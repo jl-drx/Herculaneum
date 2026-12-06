@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import sys
+import tarfile
 import time
 
 import numpy as np
@@ -150,14 +151,30 @@ def main() -> None:
     out_dir = Path("/content/drive/MyDrive/Herculaneum/v2/track_b/phase2c_dense_head")
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    crops_dir = cache_dir / "crops_9um"
+    drive_tar = Path("/content/drive/MyDrive/Herculaneum/v2/cache/crops_9um_s42.tar")
+    drive_tar.parent.mkdir(parents=True, exist_ok=True)
+    if not (crops_dir / "index_s42_tr24_va16.json").exists() and drive_tar.exists():
+        print(f"Restoring cached crops from {drive_tar} ...")
+        crops_dir.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(drive_tar, "r") as tf:
+            tf.extractall(crops_dir)
+
     splits = materialize_9um_crop_cache(
         parquet_path=cache_dir / "stos_datasets" / "stos" / "stos_ink_labels.parquet",
-        cache_dir=cache_dir / "crops_9um",
+        cache_dir=crops_dir,
         crops_per_train_scroll=24,
         crops_per_val_scroll=16,
         crop_side=128,
         seed=42,
     )
+    if not drive_tar.exists():
+        print(f"Saving single-file crop archive to {drive_tar} for 2-second future restarts...")
+        tmp_tar = drive_tar.with_suffix(".tar.tmp")
+        with tarfile.open(tmp_tar, "w") as tf:
+            for p in sorted(crops_dir.iterdir()):
+                tf.add(p, arcname=p.name)
+        tmp_tar.replace(drive_tar)
 
     dinovol = load_dinovol_backbone(
         cache_dir / "checkpoints" / "teacher_step_640000.pt",
