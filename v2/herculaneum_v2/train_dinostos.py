@@ -21,7 +21,7 @@ import time
 from typing import Any
 
 from .colab_runtime import AtomicCheckpointManager
-from .dinostos import DinoStosConfig, DinoStosWrapper, anti_bleed_penalty
+from .dinostos import DinoStosConfig, DinoStosWrapper, DinovolProbe3D, anti_bleed_penalty
 from .dinovol_loader import LoadedDinovol, extract_dinovol_grid, load_dinovol_backbone
 from .leakage_guard import LeakageGuard
 from .metrics import (
@@ -361,6 +361,213 @@ def evaluate_on_crops(
     return summary
 
 
+def inspect_label_distribution(parquet_path: str | Path) -> dict[str, dict[str, int]]:
+    """Return exact per-scroll label counts from a stos scribble parquet."""
+    import pandas as pd  # type: ignore
+
+    df = pd.read_parquet(parquet_path)
+    out: dict[str, dict[str, int]] = {}
+    if "scroll" in df.columns and "label" in df.columns:
+        for (sc, lbl), cnt in df.groupby(["scroll", "label"]).size().items():
+            out.setdefault(str(sc), {})[str(lbl)] = int(cnt)
+    return out
+
+
+def _augment_3d_crop(ct_u8: Any, pts_np: Any, *, full_cube_symmetry: bool = True) -> tuple[Any, Any, Any]:
+    """Apply 3D cube symmetry (48 rotations/flips) + cross-energy contrast/noise jitter."""
+    import numpy as np  # type: ignore
+
+    ct_f = ct_u8.astype(np.float32) / 255.0
+    val_m = ct_u8 > 0
+    pts_c = pts_np.copy()
+    side = ct_f.shape[0]
+
+    # 1. Random 3D axis permutation (6 permutations x 8 flips = 48 cube symmetries)
+    if full_cube_symmetry:
+        perm = list(random.choice([(0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)]))
+        if perm != [0, 1, 2]:
+            ct_f = np.transpose(ct_f, perm).copy()
+            val_m = np.transpose(val_m, perm).copy()
+            pts_c = pts_c[:, perm].copy()
+
+    # 2. Random axis flips (preserves voxel grid alignment for both CT and valid_mask)
+    for axis in (0, 1, 2):
+        if random.random() < 0.5:
+            ct_f = np.flip(ct_f, axis=axis).copy()
+            val_m = np.flip(val_m, axis=axis).copy()
+            pts_c[:, axis] = (side - 1.0) - pts_c[:, axis]
+
+    # 3. Cross-energy / cross-scroll intensity + mild noise jitter (78 keV <-> 116 keV)
+    gain = random.uniform(0.88, 1.12)
+    bias = random.uniform(-0.05, 0.05)
+    gamma = random.uniform(0.90, 1.10)
+    ct_aug = np.clip(np.power(np.clip(ct_f, 1e-4, 1.0), gamma) * gain + bias, 0.0, 1.0)
+    if random.random() < 0.5:
+        sigma = random.uniform(0.005, 0.02)
+        ct_aug = np.clip(ct_aug + np.random.normal(0.0, sigma, size=ct_aug.shape).astype(np.float32), 0.0, 1.0)
+    return ct_aug, val_m, pts_c
+
+
+def train_dinovol_probe(
+    *,
+    arm_name: str,
+    dino_ckpt: str | Path,
+    train_samples: list[CropSample],
+    val_samples: list[CropSample],
+    out_dir: str | Path,
+    steps: int = 200,
+    eval_every: int = 50,
+    batch_size: int = 4,
+    lr: float = 1e-3,
+    precision: str = "bfloat16",
+    seed: int = 42,
+    villa_root: str | Path = "/content/villa",
+    wandb_project: str | None = "herculaneum-v2-3d-ink",
+) -> dict[str, Any]:
+    """Train a standalone 3D ink probe directly on frozen DINOVOL-8um patch features."""
+    import numpy as np  # type: ignore
+    import torch  # type: ignore
+    import torch.nn.functional as F  # type: ignore
+
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    amp_dtype = torch.bfloat16 if precision == "bfloat16" else torch.float16
+    use_amp = device.type == "cuda"
+
+    dinovol = load_dinovol_backbone(dino_ckpt, device=device, villa_root=villa_root, freeze=True)
+    probe = DinovolProbe3D(dinovol.embed_dim, hidden_dim=128, dropout=0.2).to(device)
+    run_dir = Path(out_dir) / arm_name
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    def _sample_probe(logits_B1DHW: Any, pts_list: list[Any], side: int) -> Any:
+        outs = []
+        for k, pts in enumerate(pts_list):
+            # grid_sample expects (x, y, z) normalized to [-1, 1]
+            norm = (pts / max(1.0, float(side - 1))) * 2.0 - 1.0
+            grid = norm[:, [2, 1, 0]].view(1, 1, 1, -1, 3)
+            sampled = F.grid_sample(
+                logits_B1DHW[k : k + 1].float(),
+                grid,
+                mode="bilinear",
+                padding_mode="border",
+                align_corners=True,
+            )
+            outs.append(sampled.view(-1))
+        return torch.cat(outs, dim=0)
+
+    def _eval_probe() -> dict[str, Any]:
+        probe.eval()
+        per_scroll_probs: dict[str, list[float]] = {}
+        per_scroll_labels: dict[str, list[int]] = {}
+        no_ink_probs: list[float] = []
+        recto_ink_probs: list[float] = []
+        off_recto_probs: list[float] = []
+        with torch.no_grad():
+            for s in val_samples:
+                d = np.load(s.crop_path)
+                ct_u8 = d["ct_u8"]
+                pts = torch.from_numpy(d["pts_zyx"]).to(device)
+                cls = d["cls_id"]
+                if pts.shape[0] == 0:
+                    continue
+                ct_t = torch.from_numpy(ct_u8.astype(np.float32) / 255.0).unsqueeze(0).to(device)
+                dino_grid = extract_dinovol_grid(dinovol, ct_t, amp_dtype=amp_dtype)
+                with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                    # Upsample to 32^3 (stride=4) for smooth trilinear readout
+                    lgrid = probe.forward_logits_grid(dino_grid, (32, 32, 32))
+                logits = _sample_probe(lgrid, [pts], side=ct_u8.shape[0])
+                probs = torch.sigmoid(logits).float().cpu().numpy()
+                per_scroll_probs.setdefault(s.scroll, []).extend(probs.tolist())
+                per_scroll_labels.setdefault(s.scroll, []).extend((cls == 1).astype(np.int32).tolist())
+                no_ink_probs.extend(probs[cls == 0].tolist())
+                recto_ink_probs.extend(probs[cls == 1].tolist())
+                off_recto_probs.extend(probs[cls >= 2].tolist())
+        regions = [
+            evaluate_region(sc, f"{sc}_9um", per_scroll_probs[sc], per_scroll_labels[sc])
+            for sc in sorted(per_scroll_probs)
+        ]
+        summary = equal_parent_summary(regions)
+        summary["no_ink_fpr_at_05"] = blank_papyrus_fpr(no_ink_probs, threshold=0.5) if no_ink_probs else None
+        summary["anti_bleed"] = (
+            anti_bleed_ratio(recto_ink_probs, off_recto_probs) if (recto_ink_probs and off_recto_probs) else None
+        )
+        return summary
+
+    ram_crops = []
+    for s in train_samples:
+        d = np.load(s.crop_path)
+        ram_crops.append((s.scroll, s.spacing_um, d["ct_u8"], d["pts_zyx"], d["cls_id"]))
+
+    opt = torch.optim.AdamW(probe.parameters(), lr=lr, weight_decay=1e-2)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=lr * 0.1)
+
+    best_ap = 0.0
+    history = []
+    t_start = time.time()
+    for step in range(1, steps + 1):
+        probe.train()
+        batch_items = random.choices(ram_crops, k=batch_size)
+        cts, pts_list, y_list = [], [], []
+        side = 128
+        for _, _, ct_u8, pts_np, cls_np in batch_items:
+            ct_aug, _, pts_c = _augment_3d_crop(ct_u8, pts_np, full_cube_symmetry=True)
+            side = ct_aug.shape[0]
+            pos_i = np.where(cls_np == 1)[0]
+            neg_i = np.where(cls_np != 1)[0]
+            sel = []
+            if pos_i.size > 0:
+                sel.append(np.random.choice(pos_i, size=min(256, pos_i.size), replace=False))
+            if neg_i.size > 0:
+                sel.append(np.random.choice(neg_i, size=min(256, neg_i.size), replace=False))
+            if not sel:
+                continue
+            idx = np.concatenate(sel)
+            cts.append(ct_aug)
+            pts_list.append(torch.from_numpy(pts_c[idx]).to(device))
+            y_list.append(torch.from_numpy((cls_np[idx] == 1).astype(np.float32)).to(device))
+        if not cts:
+            continue
+        ct_t = torch.from_numpy(np.stack(cts, axis=0)).to(device)
+        y_t = torch.cat(y_list, dim=0)
+        with torch.no_grad():
+            dino_grid = extract_dinovol_grid(dinovol, ct_t, amp_dtype=amp_dtype)
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            lgrid = probe.forward_logits_grid(dino_grid, (32, 32, 32))
+            logits = _sample_probe(lgrid, pts_list, side=side)
+            n_pos_q = y_t.sum().clamp(min=1.0)
+            n_neg_q = (1.0 - y_t).sum().clamp(min=1.0)
+            pos_weight = (n_neg_q / n_pos_q).clamp(max=4.0)
+            loss = F.binary_cross_entropy_with_logits(logits, y_t, pos_weight=pos_weight)
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(probe.parameters(), 1.0)
+        opt.step()
+        sched.step()
+
+        if step % eval_every == 0 or step == steps:
+            val_m = _eval_probe()
+            val_ap = float(val_m["equal_parent_ap"] or 0.0)
+            best_ap = max(best_ap, val_ap)
+            history.append({"step": step, "val": val_m})
+            print(
+                f"[{arm_name}] step={step}/{steps} | loss={loss.item():.4f} | "
+                f"equal_parent_ap={val_ap:.4f} | auc={val_m['equal_parent_auc']:.4f} | "
+                f"no_ink_fpr={val_m['no_ink_fpr_at_05']} | elapsed={time.time()-t_start:.1f}s"
+            )
+
+    summary = {
+        "arm": arm_name,
+        "best_val_ap": best_ap,
+        "elapsed_seconds": round(time.time() - t_start, 1),
+        "history": history,
+    }
+    (run_dir / "METRICS.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
+
+
 def train_arm(
     *,
     arm_name: str,
@@ -375,6 +582,12 @@ def train_arm(
     eval_every: int = 100,
     batch_size: int = 2,
     lr: float = 1.5e-4,
+    adapter_lr_mult: float = 10.0,
+    adapter_warmup_steps: int = 0,
+    weight_decay: float = 1e-2,
+    ema_decay: float = 0.0,
+    init_gate: float = 0.0,
+    full_cube_symmetry: bool = True,
     precision: str = "bfloat16",
     seed: int = 42,
     villa_root: str | Path = "/content/villa",
@@ -411,6 +624,9 @@ def train_arm(
         use_dino_fusion=use_dino_fusion,
         use_sheet_aux_head=False,
         anti_bleed_loss_weight=0.15 if use_anti_bleed else 0.0,
+        per_channel_gate=True,
+        init_gate=init_gate,
+        adapter_dropout=0.15,
     )
     wrapper = DinoStosWrapper(stos_model, cfg).to(device)
 
@@ -465,37 +681,47 @@ def train_arm(
         d = np.load(s.crop_path)
         ram_crops.append((s.scroll, s.spacing_um, d["ct_u8"], d["pts_zyx"], d["cls_id"]))
 
-    opt = torch.optim.AdamW(
-        [p for p in wrapper.parameters() if p.requires_grad],
-        lr=lr,
-        weight_decay=1e-4,
-    )
+    # Differential learning rates: pretrained stos backbone at lr, new dino_adapter at lr * adapter_lr_mult
+    backbone_params = [p for n, p in wrapper.named_parameters() if p.requires_grad and not n.startswith("dino_adapter.")]
+    adapter_params = [p for n, p in wrapper.named_parameters() if p.requires_grad and n.startswith("dino_adapter.")]
+    param_groups = [{"params": backbone_params, "lr": lr, "weight_decay": weight_decay}]
+    if adapter_params:
+        param_groups.append({"params": adapter_params, "lr": lr * adapter_lr_mult, "weight_decay": weight_decay})
+
+    opt = torch.optim.AdamW(param_groups)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=lr * 0.1)
+
+    # Optional EMA shadow weights for cross-scroll stability
+    ema_state: dict[str, Any] | None = None
+    if ema_decay > 0.0:
+        ema_state = {k: v.detach().clone() for k, v in wrapper.state_dict().items()}
+
+    def _eval_with_ema() -> dict[str, Any]:
+        if ema_state is None:
+            return evaluate_on_crops(wrapper, sm, val_samples, device=device, dinovol=dinovol, amp_dtype=amp_dtype)
+        orig = {k: v.detach().clone() for k, v in wrapper.state_dict().items()}
+        wrapper.load_state_dict(ema_state, strict=True)
+        try:
+            return evaluate_on_crops(wrapper, sm, val_samples, device=device, dinovol=dinovol, amp_dtype=amp_dtype)
+        finally:
+            wrapper.load_state_dict(orig, strict=True)
 
     best_ap = float(step0_metrics["equal_parent_ap"] or 0.0)
     history = [{"step": 0, "val": step0_metrics}]
     t_start = time.time()
 
     for step in range(1, steps + 1):
+        # Stage-1 adapter warmup: freeze stos trunk (keep ink head + dino_adapter active)
+        if use_dino_fusion and adapter_warmup_steps > 0:
+            freeze_trunk = step <= adapter_warmup_steps
+            for n, p in wrapper.stos.named_parameters():
+                p.requires_grad_(not freeze_trunk or n.startswith("ink."))
+
         wrapper.train()
         batch_items = random.choices(ram_crops, k=batch_size)
         cts, vals, sps, pts_list, y_list, off_list = [], [], [], [], [], []
         for _, sp_um, ct_u8, pts_np, cls_np in batch_items:
-            # Physics-matched 8-9um intensity/contrast jitter + 3D flip augmentation
-            ct_f = ct_u8.astype(np.float32) / 255.0
-            val_m = ct_u8 > 0
-            pts_c = pts_np.copy()
-            side = ct_f.shape[0]
-            # Random axis flips (preserves voxel grid alignment for both CT and valid_mask)
-            for axis in (0, 1, 2):
-                if random.random() < 0.5:
-                    ct_f = np.flip(ct_f, axis=axis).copy()
-                    val_m = np.flip(val_m, axis=axis).copy()
-                    pts_c[:, axis] = (side - 1.0) - pts_c[:, axis]
-            # Mild contrast/gain jitter for cross-energy robustness (113/116 keV)
-            gain = random.uniform(0.90, 1.10)
-            bias = random.uniform(-0.04, 0.04)
-            ct_aug = np.clip(ct_f * gain + bias, 0.0, 1.0)
+            ct_aug, val_m, pts_c = _augment_3d_crop(ct_u8, pts_np, full_cube_symmetry=full_cube_symmetry)
 
             # Balanced query subsample (up to 256 pos + 256 neg per crop)
             pos_i = np.where(cls_np == 1)[0]
@@ -547,16 +773,22 @@ def train_arm(
         opt.step()
         sched.step()
 
+        if ema_state is not None:
+            with torch.no_grad():
+                for k, v in wrapper.state_dict().items():
+                    if v.is_floating_point():
+                        ema_state[k].mul_(ema_decay).add_(v.detach(), alpha=1.0 - ema_decay)
+                    else:
+                        ema_state[k].copy_(v)
+
         if step % 50 == 0:
-            gate_val = float(torch.tanh(wrapper.dino_adapter.gate).item()) if wrapper.dino_adapter is not None else 0.0
-            print(f"[{arm_name}] step={step}/{steps} | loss={loss.item():.4f} (bce={loss_bce.item():.4f}, bleed={loss_bleed.item():.4f}) | dino_gate={gate_val:.4f} | elapsed={time.time()-t_start:.1f}s")
+            gate_val = wrapper.dino_adapter.gate_abs_mean() if wrapper.dino_adapter is not None else 0.0
+            print(f"[{arm_name}] step={step}/{steps} | loss={loss.item():.4f} (bce={loss_bce.item():.4f}, bleed={loss_bleed.item():.4f}) | dino_gate_abs={gate_val:.4f} | elapsed={time.time()-t_start:.1f}s")
             if wb_run:
                 wb_run.log({"step": step, "train/loss": float(loss.item()), "train/bce": float(loss_bce.item()), "train/bleed": float(loss_bleed.item()), "train/dino_gate": gate_val})
 
         if step % eval_every == 0 or step == steps:
-            val_m = evaluate_on_crops(
-                wrapper, sm, val_samples, device=device, dinovol=dinovol, amp_dtype=amp_dtype
-            )
+            val_m = _eval_with_ema()
             val_ap = float(val_m["equal_parent_ap"] or 0.0)
             history.append({"step": step, "val": val_m})
             print(f"[{arm_name}] EVAL step={step} | equal_parent_ap={val_ap:.4f} | auc={val_m['equal_parent_auc']:.4f} | no_ink_fpr={val_m['no_ink_fpr_at_05']} | bleed={val_m['anti_bleed']}")
@@ -568,15 +800,22 @@ def train_arm(
                     "val/no_ink_fpr": val_m["no_ink_fpr_at_05"],
                     "val/bleed_ratio": val_m["anti_bleed"]["recto_to_neighbor_ratio"] if val_m["anti_bleed"] else None,
                 })
-            # Atomic Drive checkpoint
+            # Atomic Drive checkpoint (save EMA state if active)
+            save_wrapper_state = ema_state if ema_state is not None else wrapper.state_dict()
+            stos_sd = {k.replace("stos.", "", 1): v for k, v in save_wrapper_state.items() if k.startswith("stos.")}
+            adapter_sd = (
+                {k.replace("dino_adapter.", "", 1): v for k, v in save_wrapper_state.items() if k.startswith("dino_adapter.")}
+                if wrapper.dino_adapter is not None
+                else None
+            )
             buf = io.BytesIO()
             torch.save(
                 {
                     "step": step,
                     "arm": arm_name,
-                    "stos_state": wrapper.stos.state_dict(),
+                    "stos_state": stos_sd,
                     "stos_settings": asdict(wrapper.stos.config),
-                    "dino_adapter_state": wrapper.dino_adapter.state_dict() if wrapper.dino_adapter else None,
+                    "dino_adapter_state": adapter_sd,
                     "dinostos_cfg": asdict(cfg),
                     "val_metrics": val_m,
                 },

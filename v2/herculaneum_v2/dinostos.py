@@ -40,23 +40,47 @@ class DinoStosConfig:
     use_sheet_aux_head: bool = True
     aux_sheet_loss_weight: float = 0.25
     anti_bleed_loss_weight: float = 0.15
+    per_channel_gate: bool = True
+    init_gate: float = 0.0
+    adapter_dropout: float = 0.15
 
 
 if HAS_TORCH:
 
     class DinoFeatureAdapter3D(nn.Module):
-        """Zero-init gated residual fusion of 3D DINOVOL patch grids into stos field."""
+        """Gated residual fusion of 3D DINOVOL patch grids into the stos 3D field.
 
-        def __init__(self, dino_dim: int, field_width: int, hidden_dim: int = 96) -> None:
+        Supports both exact zero-init scalar gating (``per_channel_gate=False``)
+        and fast-adapting per-channel gating (``per_channel_gate=True``) with
+        spatial dropout to prevent cross-scroll overfitting.
+        """
+
+        def __init__(
+            self,
+            dino_dim: int,
+            field_width: int,
+            hidden_dim: int = 96,
+            *,
+            per_channel_gate: bool = True,
+            init_gate: float = 0.0,
+            dropout: float = 0.15,
+        ) -> None:
             super().__init__()
             self.proj = nn.Sequential(
                 nn.GroupNorm(num_groups=min(16, dino_dim), num_channels=dino_dim),
+                nn.Dropout3d(p=dropout) if dropout > 0 else nn.Identity(),
                 nn.Conv3d(dino_dim, hidden_dim, kernel_size=1, bias=False),
+                nn.GroupNorm(num_groups=min(8, hidden_dim), num_channels=hidden_dim),
                 nn.GELU(),
                 nn.Conv3d(hidden_dim, field_width, kernel_size=3, padding=1, bias=True),
             )
-            # Zero-init scalar residual gate: exact identity with pretrained stos at step 0
-            self.gate = nn.Parameter(torch.zeros(1))
+            if per_channel_gate:
+                self.gate = nn.Parameter(torch.full((1, field_width, 1, 1, 1), float(init_gate)))
+            else:
+                self.gate = nn.Parameter(torch.full((1,), float(init_gate)))
+
+        def gate_abs_mean(self) -> float:
+            return float(torch.tanh(self.gate).abs().mean().item())
 
         def forward(
             self,
@@ -75,6 +99,31 @@ if HAS_TORCH:
                 dino_up = dino_grid
             delta = self.proj(dino_up)
             return stos_field + torch.tanh(self.gate) * delta
+
+
+    class DinovolProbe3D(nn.Module):
+        """Standalone lightweight 3D ink probe directly on frozen DINOVOL grids.
+
+        Measures the pure cross-scroll ink signal already encoded by DINOVOL-8um
+        with zero stos backbone involvement.
+        """
+
+        def __init__(self, dino_dim: int, hidden_dim: int = 128, dropout: float = 0.2) -> None:
+            super().__init__()
+            self.head = nn.Sequential(
+                nn.GroupNorm(num_groups=min(16, dino_dim), num_channels=dino_dim),
+                nn.Dropout3d(p=dropout),
+                nn.Conv3d(dino_dim, hidden_dim, kernel_size=3, padding=1, bias=False),
+                nn.GroupNorm(num_groups=8, num_channels=hidden_dim),
+                nn.GELU(),
+                nn.Conv3d(hidden_dim, 1, kernel_size=1),
+            )
+
+        def forward_logits_grid(self, dino_grid: torch.Tensor, target_shape: tuple[int, int, int]) -> torch.Tensor:
+            logits = self.head(dino_grid)  # [B, 1, gd, gh, gw]
+            if logits.shape[2:] != target_shape:
+                logits = F.interpolate(logits, size=target_shape, mode="trilinear", align_corners=False)
+            return logits
 
 
     class SheetFaceAuxiliaryHead(nn.Module):
@@ -101,7 +150,12 @@ if HAS_TORCH:
             self.cfg = cfg
             self.dino_adapter = (
                 DinoFeatureAdapter3D(
-                    cfg.dino_embed_dim, cfg.stos_field_width, cfg.adapter_hidden_dim
+                    cfg.dino_embed_dim,
+                    cfg.stos_field_width,
+                    cfg.adapter_hidden_dim,
+                    per_channel_gate=cfg.per_channel_gate,
+                    init_gate=cfg.init_gate,
+                    dropout=cfg.adapter_dropout,
                 )
                 if cfg.use_dino_fusion
                 else None
