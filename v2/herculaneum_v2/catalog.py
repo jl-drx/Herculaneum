@@ -7,6 +7,7 @@ against live ``ScrollPrize/villa`` ``prizeEligibility.json`` and
 from __future__ import annotations
 
 from dataclasses import dataclass
+import gzip
 import json
 from typing import Any
 
@@ -145,6 +146,8 @@ TARGET_SCROLLS: tuple[ScrollTarget, ...] = (
 def fetch_live_scroll_assets(scroll: str, volume_id: str) -> dict[str, Any]:
     """Fetch live S3 URLs for a scroll's OME-Zarr, surface predictions, and segments."""
     raw = fetch_s3_bytes_safe(S3_METADATA_URL)
+    if raw[:2] == b"\x1f\x8b":
+        raw = gzip.decompress(raw)
     meta = json.loads(raw.decode("utf-8"))["samples"]
     sample = meta.get(scroll)
     if sample is None:
