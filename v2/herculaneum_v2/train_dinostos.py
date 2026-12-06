@@ -82,9 +82,26 @@ class CropSample:
     n_off_recto: int
 
 
+def _points_to_f32_array(pts: Any) -> Any:
+    """Convert PyArrow list-of-lists or object-dtype ndarray of 3D coords to float32 [N, 3]."""
+    import numpy as np  # type: ignore
+
+    if pts is None:
+        return np.empty((0, 3), dtype=np.float32)
+    if isinstance(pts, np.ndarray) and pts.dtype != object:
+        arr = pts.astype(np.float32, copy=False)
+    else:
+        rows = [np.asarray(p, dtype=np.float32) for p in pts]
+        if not rows:
+            return np.empty((0, 3), dtype=np.float32)
+        arr = np.stack(rows, axis=0)
+    if arr.ndim != 2 or arr.shape[1] != 3:
+        return np.empty((0, 3), dtype=np.float32)
+    return arr
+
+
 def vectorized_leakage_audit(parquet_path: str | Path, guard: LeakageGuard) -> dict[str, Any]:
     """Fast vectorized Gate 1 Zero-Leakage audit (<0.5s on 300k scribbles)."""
-    import numpy as np  # type: ignore
     import pandas as pd  # type: ignore
 
     df = pd.read_parquet(parquet_path)
@@ -101,7 +118,7 @@ def vectorized_leakage_audit(parquet_path: str | Path, guard: LeakageGuard) -> d
             continue
         cutoff = float(reg.z_reserved_start - guard.safety_margin_voxels - 128)
         for pts in sub["points_zyx"]:
-            arr = np.asarray(pts, dtype=np.float32)
+            arr = _points_to_f32_array(pts)
             if arr.size and float(arr[:, 0].max()) >= cutoff:
                 blocked += 1
     return {
@@ -158,8 +175,8 @@ def materialize_9um_crop_cache(
             cid = LABEL_TO_CLASS.get(str(lbl))
             if cid is None:
                 continue
-            arr = np.asarray(pts, dtype=np.float32)
-            if arr.ndim != 2 or arr.shape[1] != 3 or arr.shape[0] == 0:
+            arr = _points_to_f32_array(pts)
+            if arr.shape[0] == 0:
                 continue
             pts_l2 = arr / 4.0
             pts_list.append(pts_l2)
@@ -466,12 +483,14 @@ def train_arm(
         for _, sp_um, ct_u8, pts_np, cls_np in batch_items:
             # Physics-matched 8-9um intensity/contrast jitter + 3D flip augmentation
             ct_f = ct_u8.astype(np.float32) / 255.0
+            val_m = ct_u8 > 0
             pts_c = pts_np.copy()
             side = ct_f.shape[0]
-            # Random axis flips (preserves voxel grid alignment)
+            # Random axis flips (preserves voxel grid alignment for both CT and valid_mask)
             for axis in (0, 1, 2):
                 if random.random() < 0.5:
                     ct_f = np.flip(ct_f, axis=axis).copy()
+                    val_m = np.flip(val_m, axis=axis).copy()
                     pts_c[:, axis] = (side - 1.0) - pts_c[:, axis]
             # Mild contrast/gain jitter for cross-energy robustness (113/116 keV)
             gain = random.uniform(0.90, 1.10)
@@ -490,7 +509,7 @@ def train_arm(
                 continue
             idx = np.concatenate(sel)
             cts.append(ct_aug)
-            vals.append(ct_u8 > 0)
+            vals.append(val_m)
             sps.append(sp_um)
             pts_list.append(torch.from_numpy(pts_c[idx]).to(device))
             y_list.append(torch.from_numpy((cls_np[idx] == 1).astype(np.float32)).to(device))
