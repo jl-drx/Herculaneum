@@ -109,7 +109,7 @@ def fit_and_eval_probe(X_tr, y_tr, X_va, y_va, cls_va, sc_va, *, hidden=0, steps
         regions.append(evaluate_region(sc, f"{sc}_9um", probs[m].tolist(), y_va[m].tolist()))
     summary = equal_parent_summary(regions)
     no_ink_m = cls_va == 0
-    summary["no_ink_fpr_at_05"] = blank_papyrus_fpr(probs[no_ink_m].tolist(), 0.5) if np.any(no_ink_m) else None
+    summary["no_ink_fpr_at_05"] = blank_papyrus_fpr(probs[no_ink_m].tolist(), threshold=0.5) if np.any(no_ink_m) else None
     return summary, probs
 
 
@@ -220,7 +220,7 @@ def main() -> None:
                 for sc in sorted(set(sc_va.tolist()))
             ]
             s = equal_parent_summary(regs)
-            fpr = blank_papyrus_fpr(p_blend[cls_va == 0].tolist(), 0.5)
+            fpr = blank_papyrus_fpr(p_blend[cls_va == 0].tolist(), threshold=0.5)
             key = f"blend_{ck_label}_a{int(alpha*100)}"
             results[key] = {"ap": s["equal_parent_ap"], "auc": s["equal_parent_auc"], "no_ink_fpr": fpr}
             print(f"  {ck_label} (alpha={alpha:.2f} stos + {1-alpha:.2f} {best_dino_tag}) | AP={s['equal_parent_ap']:.4f} | AUC={s['equal_parent_auc']:.4f} | no_ink_FPR={fpr:.4f}")
