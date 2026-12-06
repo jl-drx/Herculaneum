@@ -175,45 +175,75 @@ def extract_dinovol_point_features(
         mean = x.mean(dim=(1, 2, 3), keepdim=True)
         std = x.std(dim=(1, 2, 3), keepdim=True).clamp(min=1e-5)
         x = (x - mean) / std
+    elif norm_mode == "zscore_nonzero":
+        # Z-score over non-zero CT voxels only (ignoring masked background zeros)
+        out_x = []
+        for b in range(B):
+            xb = x[b]
+            nz = xb > 0
+            if nz.any():
+                m = xb[nz].mean()
+                s = xb[nz].std().clamp(min=1e-5)
+                out_x.append((xb - m) / s)
+            else:
+                out_x.append(xb)
+        x = torch.stack(out_x, dim=0)
+    elif norm_mode == "u8":
+        x = x * 255.0
     elif norm_mode == "none":
         pass
     else:
         raise ValueError(f"Unknown norm_mode: {norm_mode}")
     x = x.unsqueeze(1)  # [B, 1, D, H, W]
 
-    use_amp = (amp_dtype is not None) and (ct_BDHW.device.type == "cuda")
-    with torch.amp.autocast(device_type=ct_BDHW.device.type, dtype=amp_dtype, enabled=use_amp):
-        out = loaded.backbone.forward_features(x)
-        skips = out["embed_skips"]
-        patch_tokens = out.get("x_norm_patchtokens")
-        if patch_tokens is None:
-            patch_tokens = out.get("patch_tokens")
-        if patch_tokens is None:
-            n_patches = token_shape[0] * token_shape[1] * token_shape[2]
-            full = out.get("x_prenorm") or out.get("x_norm")
-            patch_tokens = full[:, -n_patches:, :]
-        token_grid = patch_tokens.reshape(B, *token_shape, patch_tokens.shape[-1])
+    captured_trunk: list[Any] = []
 
-        ink_parts, dense_parts, tok_parts = [], [], []
-        for k, pts in enumerate(pts_list):
-            # pts: [P, 3] in zyx input-voxel coordinates -> [1, P, 3]
-            pts_b = pts.unsqueeze(0).to(device=ct_BDHW.device, dtype=torch.float32)
-            skips_k = [s[k : k + 1] for s in skips]
-            res_k = loaded.dense_head.forward_points(
-                token_grid[k : k + 1],
-                skips_k,
-                pts_b,
-                (D, H, W),
-            )
-            ink_parts.append(res_k["ink"][0])
-            dense_parts.append(res_k["dense"][0])
-            tok_parts.append(res_k["tokens"][0])
+    def _trunk_hook(_mod: Any, _inp: Any, output: Any) -> None:
+        captured_trunk.append(output.detach())
 
-    return {
+    hook_handle = loaded.dense_head.trunk_norm.register_forward_hook(_trunk_hook)
+    try:
+        use_amp = (amp_dtype is not None) and (ct_BDHW.device.type == "cuda")
+        with torch.amp.autocast(device_type=ct_BDHW.device.type, dtype=amp_dtype, enabled=use_amp):
+            out = loaded.backbone.forward_features(x)
+            skips = out["embed_skips"]
+            patch_tokens = out.get("x_norm_patchtokens")
+            if patch_tokens is None:
+                patch_tokens = out.get("patch_tokens")
+            if patch_tokens is None:
+                n_patches = token_shape[0] * token_shape[1] * token_shape[2]
+                full = out.get("x_prenorm") or out.get("x_norm")
+                patch_tokens = full[:, -n_patches:, :]
+            token_grid = patch_tokens.reshape(B, *token_shape, patch_tokens.shape[-1])
+
+            ink_parts, dense_parts, tok_parts, trunk_parts = [], [], [], []
+            for k, pts in enumerate(pts_list):
+                captured_trunk.clear()
+                # pts: [P, 3] in zyx input-voxel coordinates -> [1, P, 3]
+                pts_b = pts.unsqueeze(0).to(device=ct_BDHW.device, dtype=torch.float32)
+                skips_k = [s[k : k + 1] for s in skips]
+                res_k = loaded.dense_head.forward_points(
+                    token_grid[k : k + 1],
+                    skips_k,
+                    pts_b,
+                    (D, H, W),
+                )
+                ink_parts.append(res_k["ink"][0])
+                dense_parts.append(res_k["dense"][0])
+                tok_parts.append(res_k["tokens"][0])
+                if captured_trunk:
+                    trunk_parts.append(captured_trunk[-1][0])
+    finally:
+        hook_handle.remove()
+
+    result = {
         "ink": torch.cat(ink_parts, dim=0),
         "dense": torch.cat(dense_parts, dim=0),
         "tokens": torch.cat(tok_parts, dim=0),
     }
+    if trunk_parts:
+        result["trunk"] = torch.cat(trunk_parts, dim=0)
+    return result
 
 
 def extract_dinovol_grid(

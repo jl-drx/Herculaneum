@@ -33,8 +33,8 @@ from herculaneum_v2.stos_runner import load_stos_model_module
 from herculaneum_v2.train_dinostos import materialize_9um_crop_cache
 
 
-def extract_split_features(dinovol, samples, device, amp_dtype, norm_mode="zscore", max_pts_per_crop=1024):
-    ink_all, dense_all, tok_all, y_all, cls_all, sc_all = [], [], [], [], [], []
+def extract_split_features(dinovol, samples, device, amp_dtype, norm_mode="none", max_pts_per_crop=512):
+    ink_all, dense_all, tok_all, trunk_all, y_all, cls_all, sc_all = [], [], [], [], [], [], []
     with torch.no_grad():
         for s in samples:
             d = np.load(s.crop_path)
@@ -55,6 +55,7 @@ def extract_split_features(dinovol, samples, device, amp_dtype, norm_mode="zscor
             ink_all.append(res["ink"].float().cpu().numpy())
             dense_all.append(res["dense"].float().cpu().numpy())
             tok_all.append(res["tokens"].float().cpu().numpy())
+            trunk_all.append(res["trunk"].float().cpu().numpy())
             y_all.append((cls_np == 1).astype(np.int32))
             cls_all.append(cls_np.astype(np.int16))
             sc_all.extend([s.scroll] * len(cls_np))
@@ -63,6 +64,7 @@ def extract_split_features(dinovol, samples, device, amp_dtype, norm_mode="zscor
         "ink": np.concatenate(ink_all, axis=0),
         "dense": np.concatenate(dense_all, axis=0),
         "tokens": np.concatenate(tok_all, axis=0),
+        "trunk": np.concatenate(trunk_all, axis=0),
         "y": np.concatenate(y_all, axis=0),
         "cls": np.concatenate(cls_all, axis=0),
         "scroll": np.asarray(sc_all),
@@ -190,20 +192,22 @@ def main() -> None:
     best_dino_ap = -1.0
     best_dino_tag = ""
 
-    for norm_mode in ("zscore", "none"):
+    for norm_mode in ("none", "u8", "zscore_nonzero"):
         t1 = time.time()
         tr = extract_split_features(dinovol, splits["train"], device, amp_dtype, norm_mode=norm_mode, max_pts_per_crop=512)
         va = extract_split_features(dinovol, splits["val"], device, amp_dtype, norm_mode=norm_mode, max_pts_per_crop=0)
         print(f"\n--- norm_mode={norm_mode} extracted in {time.time()-t1:.1f}s (train_pts={len(tr['y'])}, val_pts={len(va['y'])}) ---")
 
         feature_sets = {
-            "ink_32d": (tr["ink"], va["ink"]),
-            "dense_64d": (tr["dense"], va["dense"]),
-            "ink_plus_dense_96d": (np.concatenate([tr["ink"], tr["dense"]], axis=1), np.concatenate([va["ink"], va["dense"]], axis=1)),
+            "trunk_384d": (tr["trunk"], va["trunk"]),
             "tokens_480d": (tr["tokens"], va["tokens"]),
-            "all_576d": (
-                np.concatenate([tr["ink"], tr["dense"], tr["tokens"]], axis=1),
-                np.concatenate([va["ink"], va["dense"], va["tokens"]], axis=1),
+            "trunk_plus_tok_864d": (
+                np.concatenate([tr["trunk"], tr["tokens"]], axis=1),
+                np.concatenate([va["trunk"], va["tokens"]], axis=1),
+            ),
+            "all_960d": (
+                np.concatenate([tr["ink"], tr["dense"], tr["trunk"], tr["tokens"]], axis=1),
+                np.concatenate([va["ink"], va["dense"], va["trunk"], va["tokens"]], axis=1),
             ),
         }
 
@@ -224,10 +228,11 @@ def main() -> None:
     # Late fusion test with our best B1 / B1v2 stos checkpoints!
     print("\n=== LATE FUSION CHECK: BEST STOS + BEST DINOVOL PointDenseHead ===")
     for ck_label, ck_path in [
-        ("B1_best", Path("/content/drive/MyDrive/Herculaneum/v2/track_b/phase2_pilot/B1_stos_finetune_9um/best.ckpt")),
-        ("B1v2_best", Path("/content/drive/MyDrive/Herculaneum/v2/track_b/phase2b_v2/B1v2_stos_reg_ema_9um/best.ckpt")),
+        ("B1_best", Path("/content/drive/MyDrive/Herculaneum/v2/track_b/phase2_pilot/B1_stos_finetune_9um/best.pt")),
+        ("B1v2_best", Path("/content/drive/MyDrive/Herculaneum/v2/track_b/phase2b_v2/B1v2_stos_reg_ema_9um/best.pt")),
     ]:
         if not ck_path.exists():
+            print(f"  [missing] {ck_path}")
             continue
         p_stos, y_va, cls_va, sc_va = eval_stos_probs(ck_path, splits["val"], device, amp_dtype)
         for alpha in (1.0, 0.85, 0.70, 0.50, 0.30, 0.0):
