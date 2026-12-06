@@ -20,6 +20,10 @@ class LoadedDinovol:
     patch_size: tuple[int, int, int]
     checkpoint_path: Path
     step: int | None
+    dense_head: Any = None
+    ink_dim: int = 0
+    obj_dim: int = 0
+    trunk_dim: int = 0
 
 
 def _ensure_dinovol_path(villa_root: str | Path = "/content/villa") -> None:
@@ -44,13 +48,15 @@ def load_dinovol_backbone(
     villa_root: str | Path = "/content/villa",
     spatial_shape: tuple[int, int, int] = (128, 128, 128),
     freeze: bool = True,
+    load_dense_head: bool = True,
 ) -> LoadedDinovol:
-    """Load a Hugging Face DINOVOL teacher checkpoint (e.g. ``teacher_step_640000.pt``)."""
+    """Load a Hugging Face DINOVOL teacher checkpoint including its 3D FPN PointDenseHead."""
     import torch  # type: ignore
 
     _ensure_dinovol_path(villa_root)
     from dinovol_2.model.model import (  # type: ignore
         DinoVitStudentTeacher,
+        PointDenseHead,
         _upgrade_weight_norm_state_dict_keys,
     )
 
@@ -86,12 +92,47 @@ def load_dinovol_backbone(
         backbone.global_ref_feat_shape = ref_shape
         backbone.local_ref_feat_shape = ref_shape
 
+    dense_head = None
+    ink_dim = 0
+    obj_dim = 0
+    trunk_dim = 0
+    dense_cfg = model_cfg.get("dense_head") or {}
+    dense_state = {
+        k.replace("dense_head.", "", 1): v
+        for k, v in branch_state.items()
+        if k.startswith("dense_head.")
+    }
+    if load_dense_head and dense_cfg.get("enabled", False) and dense_state:
+        backbone.return_embed_skips = True
+        embed_dim = int(getattr(backbone, "embed_dim", model_cfg.get("embed_dim", 480)))
+        hidden_dim = int(dense_cfg.get("hidden_dim", 256))
+        out_dim = int(dense_cfg.get("out_dim", 64))
+        ink_dim = int(dense_cfg.get("ink_dim", min(32, out_dim)))
+        fpn_dim = dense_cfg.get("fpn_dim")
+        dense_head = PointDenseHead(
+            embed_dim,
+            backbone.down_projection.skip_channels,
+            hidden_dim=hidden_dim,
+            out_dim=out_dim,
+            ink_dim=ink_dim,
+            fpn_dim=int(fpn_dim) if fpn_dim is not None else None,
+        )
+        dense_head.load_state_dict(dense_state, strict=True)
+        obj_dim = out_dim
+        trunk_dim = hidden_dim
+
     dev = torch.device(device)
     backbone = backbone.to(dev)
+    if dense_head is not None:
+        dense_head = dense_head.to(dev)
     if freeze:
         backbone.eval()
         for p in backbone.parameters():
             p.requires_grad_(False)
+        if dense_head is not None:
+            dense_head.eval()
+            for p in dense_head.parameters():
+                p.requires_grad_(False)
 
     embed_dim = int(getattr(backbone, "embed_dim", model_cfg.get("embed_dim", 480)))
     return LoadedDinovol(
@@ -100,7 +141,79 @@ def load_dinovol_backbone(
         patch_size=patch_size,
         checkpoint_path=ckpt_path,
         step=ckpt.get("step"),
+        dense_head=dense_head,
+        ink_dim=ink_dim,
+        obj_dim=obj_dim,
+        trunk_dim=trunk_dim,
     )
+
+
+def extract_dinovol_point_features(
+    loaded: LoadedDinovol,
+    ct_BDHW: Any,
+    pts_list: list[Any],
+    *,
+    amp_dtype: Any = None,
+    norm_mode: str = "zscore",
+) -> dict[str, Any]:
+    """Extract full-resolution PointDenseHead features (ink [32], dense [64], fpn/skips) at query points.
+
+    Uses the checkpoint's pretrained 640k-step 3D FPN + CNN skips (stride 1, 2, 4) + ViT tokens.
+    Returns concatenated tensors across the batch matching ``_sample_field_batch`` order.
+    """
+    import torch  # type: ignore
+
+    if loaded.dense_head is None:
+        raise RuntimeError("LoadedDinovol has no dense_head; pass load_dense_head=True")
+
+    B, D, H, W = ct_BDHW.shape
+    pz, py, px = loaded.patch_size
+    token_shape = (D // pz, H // py, W // px)
+
+    x = ct_BDHW.float()
+    if norm_mode == "zscore":
+        mean = x.mean(dim=(1, 2, 3), keepdim=True)
+        std = x.std(dim=(1, 2, 3), keepdim=True).clamp(min=1e-5)
+        x = (x - mean) / std
+    elif norm_mode == "none":
+        pass
+    else:
+        raise ValueError(f"Unknown norm_mode: {norm_mode}")
+    x = x.unsqueeze(1)  # [B, 1, D, H, W]
+
+    use_amp = (amp_dtype is not None) and (ct_BDHW.device.type == "cuda")
+    with torch.amp.autocast(device_type=ct_BDHW.device.type, dtype=amp_dtype, enabled=use_amp):
+        out = loaded.backbone.forward_features(x)
+        skips = out["embed_skips"]
+        patch_tokens = out.get("x_norm_patchtokens")
+        if patch_tokens is None:
+            patch_tokens = out.get("patch_tokens")
+        if patch_tokens is None:
+            n_patches = token_shape[0] * token_shape[1] * token_shape[2]
+            full = out.get("x_prenorm") or out.get("x_norm")
+            patch_tokens = full[:, -n_patches:, :]
+        token_grid = patch_tokens.reshape(B, *token_shape, patch_tokens.shape[-1])
+
+        ink_parts, dense_parts, tok_parts = [], [], []
+        for k, pts in enumerate(pts_list):
+            # pts: [P, 3] in zyx input-voxel coordinates -> [1, P, 3]
+            pts_b = pts.unsqueeze(0).to(device=ct_BDHW.device, dtype=torch.float32)
+            skips_k = [s[k : k + 1] for s in skips]
+            res_k = loaded.dense_head.forward_points(
+                token_grid[k : k + 1],
+                skips_k,
+                pts_b,
+                (D, H, W),
+            )
+            ink_parts.append(res_k["ink"][0])
+            dense_parts.append(res_k["dense"][0])
+            tok_parts.append(res_k["tokens"][0])
+
+    return {
+        "ink": torch.cat(ink_parts, dim=0),
+        "dense": torch.cat(dense_parts, dim=0),
+        "tokens": torch.cat(tok_parts, dim=0),
+    }
 
 
 def extract_dinovol_grid(
