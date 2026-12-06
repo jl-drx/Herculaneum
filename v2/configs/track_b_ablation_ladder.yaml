@@ -1,0 +1,72 @@
+# Herculaneum 2.0 — Track B: DinoStos-3D Frontier Ablation Ladder
+# Target: $150,000 3D Ink Detection Prize (Deadline 10 Jan 2027)
+# Strictly obeys Gate 1 Zero-Leakage Guard (no training in top-z third of 13 GP scrolls or PHerc0841).
+experiment_family: track_b_dinostos_3d
+version: 1
+seed: 42
+
+leakage_guard:
+  safety_margin_voxels: 256
+  holdout_scrolls: [PHerc0841]
+  allowed_pretrained_dinovol:
+    - scrollprize/dinovol_8um_ps192_102126
+    - scrollprize/dinovol_ps8_9.6um_101626
+    - scrollprize/g256_compassrope_qknorm_step_781000
+
+eval_gate:
+  primary_metric: equal_parent_ap
+  secondary_metrics:
+    - equal_parent_auc
+    - blank_papyrus_fpr_at_05
+    - recto_to_neighbor_bleed_ratio
+  crop_max_mm: 2.5   # 3D Ink Prize hard physical crop limit
+
+arms:
+  B0_stos_baseline:
+    description: "Frozen released scrollprize/stos baseline on fixed cross-scroll 8-9um validation"
+    init_checkpoint: scrollprize/stos:stos-25.57m-linear-fs4.pt
+    field_stride: 4
+    use_dino_fusion: false
+    use_sheet_aux_head: false
+    train_steps: 0
+
+  B1_physics_8_9um_finetune:
+    description: "Physics-matched 2.4->9um degradation + native 8-9um consensus scribbles + per-stream loss norm"
+    init_checkpoint: scrollprize/stos:stos-25.57m-linear-fs4.pt
+    field_stride: 2
+    stem: unet
+    use_dino_fusion: false
+    use_sheet_aux_head: false
+    stream_coefficients:
+      human_seed_scribbles: 0.65
+      consensus_8_9um_pseudo: 0.35
+    learning_rate: 1.5e-4
+    weight_decay: 1.0e-4
+    ema_momentum: 0.994
+    train_steps: 15000
+    go_criterion: "equal_parent_ap >= B0 + 0.03 and blank_papyrus_fpr <= B0"
+
+  B2_dinostos_3d_fusion:
+    description: "Zero-init DinoFeatureAdapter3D fusing frozen/LoRA DINOVOL-8um embeddings into stos 3D field"
+    init_checkpoint: B1_best
+    dino_backbone: scrollprize/dinovol_8um_ps192_102126:teacher_step_640000.pt
+    dino_embed_dim: 480
+    adapter_hidden_dim: 96
+    freeze_dino_steps: 3000
+    unfreeze_dino_last_blocks: 2
+    use_dino_fusion: true
+    use_sheet_aux_head: false
+    learning_rate: 1.0e-4
+    train_steps: 15000
+    go_criterion: "unseen_scroll_ap > B1 and equal_parent_ap >= B1 + 0.02"
+
+  B3_sheet_anti_bleed:
+    description: "Add SheetFaceAuxiliaryHead (pherc1667-two-faced + verso/air classes) + anti-bleed penalty"
+    init_checkpoint: B2_best
+    use_dino_fusion: true
+    use_sheet_aux_head: true
+    aux_sheet_loss_weight: 0.25
+    anti_bleed_loss_weight: 0.15
+    anti_bleed_margin: -2.0
+    train_steps: 10000
+    go_criterion: "recto_to_neighbor_bleed_ratio >= 1.25 * B2 and equal_parent_ap >= B2 - 0.005"

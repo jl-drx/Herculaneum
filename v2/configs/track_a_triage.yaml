@@ -1,0 +1,42 @@
+# Herculaneum 2.0 — Track A: Multi-Scroll First Letters Discovery Sprint Config
+experiment_family: track_a_first_letters_triage
+version: 1
+seed: 42
+
+# Phase 1: Instant zero-GPU inspection of ScrollPrize's Nov 2026 reader-v4 & argus-v3 maps on PHerc0800
+pherc0800_existing_segments:
+  scroll: PHerc0800
+  volume_id: "20250521135224"
+  models_to_inspect:
+    - reader-v4
+    - argus-v3
+    - reader-v3
+
+# Phase 2: Direct 3D volumetric hotspot triage (scrollprize/stos) on unsegmented unread scrolls
+stos_triage:
+  checkpoint_repo: scrollprize/stos
+  checkpoint_file: stos-25.57m-linear-fs4.pt
+  output_stride: 4
+  slab_depth_voxels: 256
+  slab_hw_voxels: 768
+  z_sample_fractions: [0.25, 0.50, 0.75]
+  # Strictly enforce lower 2/3 z-range on Grand Prize volumes even for inference triage
+  respect_grand_prize_z_reserve: true
+  # Priority queue: freshly uploaded Nov 2026 scrolls + lasagna-ready intact unread scrolls
+  priority_scrolls:
+    - PHerc0483B   # Fresh Nov 24 2026 scan; non-GP; 0 public segments
+    - PHerc0268    # Fresh Nov 10 2026 scan; lasagna+normals ready; 0 public segments
+    - PHerc0800    # Search unsegmented wraps beyond the 6 public auto-grown meshes
+    - PHerc0125    # Lasagna + umbilicus + surface pred ready; 0 public segments
+    - PHerc0358    # Lasagna + umbilicus ready; 0 public segments
+    - PHerc1203    # Lasagna + umbilicus ready; 0 public segments
+
+# Phase 3: Hotspot promotion criteria for surface unwrapping + reader-v4/argus-v3 confirmation
+hotspot_promotion:
+  min_p995_prob: 0.65
+  require_sheet_aligned_mip: true
+  confirm_models:
+    - domenicor046/reader-v4
+    - ruiconte/argus-v3
+    - Pygosceles/3D-Reader-V3
+  require_forward_reverse_asymmetry: true
