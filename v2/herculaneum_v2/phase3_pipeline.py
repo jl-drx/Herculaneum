@@ -522,20 +522,13 @@ def train_phase3_stos(
 
     # Pre-load all training crops into High-RAM host memory (256 crops * 2MB = ~512 MB!)
     ram_crops = []
-    scroll_buckets: dict[str, list[int]] = {}
-    for idx, s in enumerate(train_samples):
+    for s in train_samples:
         d = np.load(s.crop_path)
         ram_crops.append((s.scroll, s.spacing_um, d["ct_u8"], d["pts_zyx"], d["cls_id"]))
-        scroll_buckets.setdefault(s.scroll, []).append(idx)
-    scroll_names = sorted(scroll_buckets.keys())
 
-    # Balanced scroll sampling (equal probability per scroll prevents PHerc1667 dominance!)
+    # Crop-proportional sampling (96 PHerc1667, 72 PHerc0139, 72 PHercParis4, 16 PHerc0500P2 -> ~6% PHerc0500P2)
     def _sample_balanced_batch(k: int) -> list[Any]:
-        out = []
-        for _ in range(k):
-            sc = random.choice(scroll_names)
-            out.append(ram_crops[random.choice(scroll_buckets[sc])])
-        return out
+        return random.choices(ram_crops, k=k)
 
     opt = torch.optim.AdamW(stos_model.parameters(), lr=lr, weight_decay=weight_decay)
     warmup = max(20, steps // 20)
@@ -589,11 +582,11 @@ def train_phase3_stos(
             off_i = np.where(cls_np >= 2)[0]
             sel = []
             if pos_i.size > 0:
-                sel.append(np.random.choice(pos_i, size=min(256, pos_i.size), replace=False))
+                sel.append(np.random.choice(pos_i, size=min(192, pos_i.size), replace=False))
             if neg_i.size > 0:
-                sel.append(np.random.choice(neg_i, size=min(192, neg_i.size), replace=False))
+                sel.append(np.random.choice(neg_i, size=min(256, neg_i.size), replace=False))
             if off_i.size > 0:
-                sel.append(np.random.choice(off_i, size=min(128, off_i.size), replace=False))
+                sel.append(np.random.choice(off_i, size=min(160, off_i.size), replace=False))
             if not sel:
                 continue
             idx = np.concatenate(sel)
@@ -617,11 +610,9 @@ def train_phase3_stos(
             field = stos_model(ct_t, val_t, sp_t)
             q_feat = _sample_field_batch(sm, field, pts_list, stos_model.config.field_stride)
             logits = sm.ink_logits(stos_model.ink, q_feat)
-            n_pos_q = y_t.sum().clamp(min=1.0)
-            n_neg_q = (1.0 - y_t).sum().clamp(min=1.0)
-            pos_weight = (n_neg_q / n_pos_q).clamp(max=4.0)
-            loss_bce = F.binary_cross_entropy_with_logits(logits, y_t, pos_weight=pos_weight)
-            loss_bleed = anti_bleed_penalty(logits, off_t, margin=-2.5)
+            # Calibrated unweighted BCE (pos_weight=1.0) + strong anti-bleed penalty preserves low no_ink_FPR & high bleed_ratio
+            loss_bce = F.binary_cross_entropy_with_logits(logits, y_t)
+            loss_bleed = anti_bleed_penalty(logits, off_t, margin=-3.0)
             loss = loss_bce + anti_bleed_weight * loss_bleed
 
         opt.zero_grad(set_to_none=True)
@@ -819,26 +810,20 @@ def train_phase3_point_fusion(
     va = _extract_joint(val_samples, max_pts=0, use_stos_tta=True)
     vb = _extract_joint(val_bleed_samples, max_pts=0, use_stos_tta=True) if val_bleed_samples else None
 
-    # 1. Train clean linear DINOVOL PointDenseHead ink head on all 256 train crops (scroll-balanced weights)
+    # 1. Train clean calibrated linear DINOVOL PointDenseHead ink head (no LayerNorm across mixed unit/non-unit subspaces!)
     Xtr_d = torch.from_numpy(tr["dino_all"]).float().to(device)
     ytr = torch.from_numpy(tr["y"]).float().to(device)
-    # Scroll-balanced sample weights so PHerc1667 doesn't dominate linear probe
-    sc_tr = tr["scroll"]
-    uniq_sc, sc_cnt = np.unique(sc_tr, return_counts=True)
-    sc_w_map = {s: float(len(sc_tr)) / (len(uniq_sc) * float(c)) for s, c in zip(uniq_sc.tolist(), sc_cnt.tolist())}
-    sample_w = torch.from_numpy(np.asarray([sc_w_map[s] for s in sc_tr.tolist()], dtype=np.float32)).to(device)
+    off_tr = torch.from_numpy(tr["cls"] >= 2).to(device)
 
-    dino_head = nn.Sequential(nn.LayerNorm(Xtr_d.shape[1]), nn.Dropout(0.35), nn.Linear(Xtr_d.shape[1], 1)).to(device)
-    opt_d = torch.optim.AdamW(dino_head.parameters(), lr=5e-3, weight_decay=5e-2)
-    n_pos = ytr.sum().clamp(min=1.0)
-    n_neg = (1.0 - ytr).sum().clamp(min=1.0)
-    pos_w = (n_neg / n_pos).clamp(max=4.0)
+    dino_head = nn.Linear(Xtr_d.shape[1], 1).to(device)
+    opt_d = torch.optim.AdamW(dino_head.parameters(), lr=8e-3, weight_decay=2e-2)
 
     for _ in range(500):
         dino_head.train()
         lg = dino_head(Xtr_d).squeeze(-1)
-        per_pt = F.binary_cross_entropy_with_logits(lg, ytr, pos_weight=pos_w, reduction="none")
-        loss = (per_pt * sample_w).mean()
+        loss_bce = F.binary_cross_entropy_with_logits(lg, ytr)
+        loss_bleed = anti_bleed_penalty(lg, off_tr, margin=-3.0)
+        loss = loss_bce + 0.5 * loss_bleed
         opt_d.zero_grad(set_to_none=True)
         loss.backward()
         opt_d.step()

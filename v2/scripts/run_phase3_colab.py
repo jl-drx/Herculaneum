@@ -33,7 +33,7 @@ def main() -> None:
     t0 = time.time()
     cache_dir = Path("/content/cache")
     drive_root = Path("/content/drive/MyDrive/Herculaneum/v2")
-    out_dir = drive_root / "track_b" / "phase3_scaleup"
+    out_dir = drive_root / "track_b" / "phase3b_calibrated"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     parquet_path = cache_dir / "stos_datasets" / "stos" / "stos_ink_labels.parquet"
@@ -63,9 +63,9 @@ def main() -> None:
         sum(x.n_off_recto for x in splits["val_bleed"]),
     )
 
-    # 2. Arm P3-A: 1,000-step balanced-scroll EMA + 48-sym cube aug + anti-bleed stos
+    # 2. Arm P3-A v2: 1,000-step calibrated (pos_weight=1.0) + strong anti-bleed + crop-proportional EMA stos
     p3a = train_phase3_stos(
-        arm_name="P3A_stos_256crops_ema_antibleed",
+        arm_name="P3B_cal_stos_256crops_ema_antibleed",
         stos_ckpt=stos_ckpt,
         train_samples=splits["train"],
         val_samples=splits["val"],
@@ -77,14 +77,14 @@ def main() -> None:
         lr=1.0e-4,
         weight_decay=1.0e-2,
         ema_decay=0.99,
-        anti_bleed_weight=0.20,
+        anti_bleed_weight=0.50,
         precision=profile.precision,
         seed=101,
     )
 
-    # 3. Arm P3-B: Point-level DinoStos-3D v3 (P3-A 8x TTA stos + DINOVOL PointDenseHead 960d [0,1] CT)
+    # 3. Arm P3-B v2: Calibrated point-level DinoStos-3D v3 (P3-A v2 8x TTA stos + clean linear DINOVOL PointDenseHead 960d)
     p3b = train_phase3_point_fusion(
-        arm_name="P3B_dinostos_v3_point_fusion",
+        arm_name="P3B_cal_dinostos_v3_point_fusion",
         stos_base_ckpt=stos_ckpt,
         p3a_best_ckpt=p3a["summary"]["best_ckpt_path"],
         dino_ckpt=dino_ckpt,
@@ -101,7 +101,7 @@ def main() -> None:
     vis_stats = render_pherc0483b_before_after(
         stos_base_ckpt=stos_ckpt,
         p3a_best_ckpt=p3a["summary"]["best_ckpt_path"],
-        out_png=out_dir / "PHerc0483B_B0_vs_Phase3_MIP.png",
+        out_png=out_dir / "PHerc0483B_B0_vs_Phase3B_Calibrated_MIP.png",
     )
     print("Visual comparison saved:", vis_stats)
 
