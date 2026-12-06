@@ -251,23 +251,27 @@ def extract_dinovol_grid(
     ct_BDHW: Any,
     *,
     amp_dtype: Any = None,
+    norm_mode: str = "zscore",
 ) -> Any:
-    """Extract 3D spatial feature grid ``[B, C_dino, D//p, H//p, W//p]`` from raw CT [0, 1].
-
-    Applies per-crop robust standardization before invoking the DINOVOL teacher
-    backbone so contrast variations across scrolls/energies are normalized.
-    """
+    """Extract 3D spatial feature grid ``[B, C_dino, D//p, H//p, W//p]`` from raw CT [0, 1]."""
     import torch  # type: ignore
 
     B, D, H, W = ct_BDHW.shape
     pz, py, px = loaded.patch_size
     gd, gh, gw = D // pz, H // py, W // px
 
-    # Per-crop z-score standardization (safe on CUDA/bf16)
     x = ct_BDHW.float()
-    mean = x.mean(dim=(1, 2, 3), keepdim=True)
-    std = x.std(dim=(1, 2, 3), keepdim=True).clamp(min=1e-5)
-    x = ((x - mean) / std).unsqueeze(1)  # [B, 1, D, H, W]
+    if norm_mode == "zscore":
+        mean = x.mean(dim=(1, 2, 3), keepdim=True)
+        std = x.std(dim=(1, 2, 3), keepdim=True).clamp(min=1e-5)
+        x = (x - mean) / std
+    elif norm_mode == "u8":
+        x = x * 255.0
+    elif norm_mode == "none":
+        pass
+    else:
+        raise ValueError(f"Unknown norm_mode: {norm_mode}")
+    x = x.unsqueeze(1)  # [B, 1, D, H, W]
 
     use_amp = (amp_dtype is not None) and (ct_BDHW.device.type == "cuda")
     with torch.amp.autocast(device_type=ct_BDHW.device.type, dtype=amp_dtype, enabled=use_amp):
