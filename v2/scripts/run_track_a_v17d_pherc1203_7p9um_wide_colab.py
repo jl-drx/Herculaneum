@@ -17,39 +17,43 @@ from __future__ import annotations
 
 import gc
 import json
+from pathlib import Path
 import sys
 import time
-from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
 from scipy.ndimage import map_coordinates
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+REPO_V2 = Path(__file__).resolve().parents[1]
+if str(REPO_V2) not in sys.path:
+    sys.path.insert(0, str(REPO_V2))
+SCRIPTS_DIR = REPO_V2 / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 
-from v2.lib.gpu_profile import select_gpu_profile
-from v2.lib.s3_zarr import open_s3_zarr_array
-from v2.scripts.run_track_a_v10_grand_sweep_colab import (
-    _compute_unwrap_qa,
-    _trace_surface_subvoxel,
+from herculaneum_v2.colab_runtime import select_gpu_profile
+from herculaneum_v2.surface_m7 import compute_flat_jacobian_mask_m7, trace_subvoxel_sheet_m7
+from herculaneum_v2.train_dinostos import open_s3_zarr_array
+
+from run_track_a_v7_tri_consensus_reader_v4_colab import (  # type: ignore
+    infer_2d_reader_both_directions,
     load_vesuvius_2d_reader,
-    predict_2d_reader,
 )
+from run_track_a_v10_pherc1203_2p4um_hunt_colab import _pick_best_2d_dir  # type: ignore
 
 PHERC1203_2P4UM_CT = "https://data.aws.ash2txt.org/samples/PHerc1203/volumes/20260319130212-2.403um-0.2m-77keV-masked.zarr"
 PHERC1203_2P4UM_SF = "https://data.aws.ash2txt.org/samples/PHerc1203/predictions/20260319130212-2.403um-0.2m-77keV-masked_surface-prediction-zarr.zarr"
 
-# Exact L2 (9.612 um) coordinates from v17A top polarity hits + 2 smooth mid-scroll anchors
+# Exact L2 (9.612 um) coordinates from v17A top polarity hits + 1 smooth mid-scroll reference
 TARGETS_L2 = [
-    ("P2_z3030_wide", 3030, 3585, 3823),  # v17A fold-free lock=91%, r4_pol=+0.28, r(R4,A3)=+0.81
-    ("P6_z3012_wide", 3012, 3772, 2764),  # v17A fold-free lock=96%, r4_pol=+0.28, r(R4,A3)=+0.83
-    ("P1_z2463_wide", 2463, 3587, 3485),  # v17A #1 score=103.3, r4_pol=+0.27, r(R4,A3)=+0.84
-    ("P5_z2463_wide", 2463, 2938, 2262),  # v17A r(R4,A3)=+0.89
-    ("P7_z3019_wide", 3019, 3238, 2545),  # v17A lock=92%, r4_pol=+0.25
-    ("MID_z1892_wide", 1892, 3300, 3300), # Mid-scroll smooth reference sheet
+    ("P2_z3030_wide", 3030, 3585, 3823),   # v17A fold-free lock=91%, r4_pol=+0.28, r(R4,A3)=+0.81
+    ("P6_z3012_wide", 3012, 3772, 2764),   # v17A fold-free lock=96%, r4_pol=+0.28, r(R4,A3)=+0.83
+    ("P1_z2463_wide", 2463, 3587, 3485),   # v17A #1 score=103.3, r4_pol=+0.27, r(R4,A3)=+0.84
+    ("P5_z2463_wide", 2463, 2938, 2262),   # v17A r(R4,A3)=+0.89
+    ("P7_z3019_wide", 3019, 3238, 2545),   # v17A lock=92%, r4_pol=+0.25
+    ("MID_z1892_wide", 1892, 3300, 3300),  # Mid-scroll smooth reference sheet
 ]
 
 
@@ -58,60 +62,42 @@ def _extract_sv17_exact_7p91um(
     z0_l2: int,
     y0_l2: int,
     x0_l2: int,
-    surf_y_l2: np.ndarray,
-    surf_x_l2: np.ndarray,
-    z_start_l2: int,
+    surf_l2: np.ndarray,
+    nrm_l2: np.ndarray,
+    flat_l2: np.ndarray,
     target_um: float = 7.91,
     l1_um: float = 4.806,
     l2_um: float = 9.612,
     n_slices: int = 17,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Upsample L2 traced sheet (9.612um) to EXACT 7.91um isotropic grid and extract SV17 from L1 (4.806um)!
 
-    Every (u, v) pixel = 7.91 um, and every normal step dn = 7.91 um (1.6458 L1 voxels)!
+    Every (u, v) pixel = 7.91 um, and every normal step dn = 7.91 um (1.64586 L1 voxels)!
     """
     import cv2  # type: ignore
 
-    u2, v2 = surf_y_l2.shape
+    u2, v2, _ = surf_l2.shape
     scale_l2_to_7p91 = l2_um / target_um  # 9.612 / 7.91 = 1.21517
-    u_t = int(round(u2 * scale_l2_to_7p91))
-    v_t = int(round(v2 * scale_l2_to_7p91))
-    # Ensure divisible by 64 for clean 2D UNet inference
-    u_t = max(256, (u_t // 64) * 64)
-    v_t = max(256, (v_t // 64) * 64)
+    u_t = max(256, (int(round(u2 * scale_l2_to_7p91)) // 64) * 64)
+    v_t = max(256, (int(round(v2 * scale_l2_to_7p91)) // 64) * 64)
 
     # Global L1 coordinates of the traced sheet on exact 7.91um grid
-    sy_l1 = (y0_l2 + cv2.resize(surf_y_l2.astype(np.float32), (v_t, u_t), interpolation=cv2.INTER_LINEAR)) * 2.0
-    sx_l1 = (x0_l2 + cv2.resize(surf_x_l2.astype(np.float32), (v_t, u_t), interpolation=cv2.INTER_LINEAR)) * 2.0
-    # z coordinate in L1 spans [2*(z0_l2 + z_start_l2), 2*(z0_l2 + z_start_l2 + u2 - 1)]
-    sz_l1 = np.linspace(
-        (z0_l2 + z_start_l2) * 2.0,
-        (z0_l2 + z_start_l2 + u2 - 1) * 2.0,
-        u_t,
-        dtype=np.float32,
-    )
-
-    # Unit normal vector in L1 (y, x) plane
-    dy = np.gradient(sy_l1, axis=1)
-    dx = np.gradient(sx_l1, axis=1)
-    norm = np.sqrt(dy * dy + dx * dx) + 1e-6
-    ny = (-dx / norm).astype(np.float32)
-    nx = (dy / norm).astype(np.float32)
+    sz_l1 = cv2.resize((surf_l2[:, :, 0] + float(z0_l2)) * 2.0, (v_t, u_t), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+    sy_l1 = cv2.resize((surf_l2[:, :, 1] + float(y0_l2)) * 2.0, (v_t, u_t), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+    sx_l1 = cv2.resize((surf_l2[:, :, 2] + float(x0_l2)) * 2.0, (v_t, u_t), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+    ny = cv2.resize(nrm_l2[:, :, 0].astype(np.float32), (v_t, u_t), interpolation=cv2.INTER_LINEAR)
+    nx = cv2.resize(nrm_l2[:, :, 1].astype(np.float32), (v_t, u_t), interpolation=cv2.INTER_LINEAR)
+    nn = np.sqrt(ny * ny + nx * nx) + 1e-6
+    ny /= nn
+    nx /= nn
+    flat_t = cv2.resize(flat_l2.astype(np.uint8), (v_t, u_t), interpolation=cv2.INTER_NEAREST) > 0
 
     step_l1 = target_um / l1_um  # 7.91 / 4.806 = 1.64586 L1 voxels per slice!
     half = n_slices // 2
     pad = int(np.ceil(half * step_l1)) + 4
 
     Z1, Y1, X1 = (int(v) for v in arr_ct_l1.shape)
-    bz0 = max(0, int(np.floor(sz_l1.min())) - 2)
-    bz1 = min(Z1, int(np.ceil(sz_l1.max())) + 3)
-    by0 = max(0, int(np.floor(sy_l1.min())) - pad)
-    by1 = min(Y1, int(np.ceil(sy_l1.max())) + pad + 1)
-    bx0 = max(0, int(np.floor(sx_l1.min())) - pad)
-    bx1 = min(X1, int(np.ceil(sx_l1.max())) + pad + 1)
-
-    # Read L1 CT slab in Z-strips of 256 to keep RAM < 2.5 GB
-    sv = np.zeros((n_slices, u_t, v_t), dtype=np.float32)
+    sv = np.zeros((n_slices, u_t, v_t), dtype=np.uint8)
     offsets = (np.arange(n_slices, dtype=np.float32) - half) * step_l1
 
     strip_u = 160
@@ -123,29 +109,24 @@ def _extract_sv17_exact_7p91um(
         ny_s = ny[u0:u1]
         nx_s = nx[u0:u1]
 
-        cz0 = max(0, int(np.floor(sz_s.min())) - 1)
-        cz1 = min(Z1, int(np.ceil(sz_s.max())) + 2)
+        cz0 = max(0, int(np.floor(sz_s.min())) - 2)
+        cz1 = min(Z1, int(np.ceil(sz_s.max())) + 3)
         cy0 = max(0, int(np.floor(sy_s.min())) - pad)
         cy1 = min(Y1, int(np.ceil(sy_s.max())) + pad + 1)
         cx0 = max(0, int(np.floor(sx_s.min())) - pad)
         cx1 = min(X1, int(np.ceil(sx_s.max())) + pad + 1)
 
         ct_block = np.asarray(arr_ct_l1[cz0:cz1, cy0:cy1, cx0:cx1], dtype=np.float32)
-        # 2D broadcast grid of z coordinates
-        zz_g = np.broadcast_to((sz_s - cz0)[:, None], (u1 - u0, v_t))
+        zz_g = sz_s - float(cz0)
         for si, off in enumerate(offsets):
-            yy_g = (sy_s + off * ny_s) - cy0
-            xx_g = (sx_s + off * nx_s) - cx0
-            sv[si, u0:u1, :] = map_coordinates(
-                ct_block,
-                [zz_g, yy_g, xx_g],
-                order=1,
-                mode="nearest",
-            )
+            yy_g = (sy_s + off * ny_s) - float(cy0)
+            xx_g = (sx_s + off * nx_s) - float(cx0)
+            sampled = map_coordinates(ct_block, [zz_g, yy_g, xx_g], order=1, mode="nearest")
+            sv[si, u0:u1, :] = np.clip(np.rint(sampled), 0, 255).astype(np.uint8)
         del ct_block
 
     ct_mid = sv[half].copy()
-    return sv, ct_mid
+    return sv, ct_mid, flat_t
 
 
 def main() -> None:
@@ -158,15 +139,17 @@ def main() -> None:
 
     profile = select_gpu_profile()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    amp_dtype = torch.bfloat16 if profile.precision == "bfloat16" else torch.float16
     print(f"=== TRACK A v17D: PHerc1203 2.403um/77keV -> EXACT 7.91um WIDE-FIELD (1.0 x 1.0 cm) | GPU={profile.tier} ===", flush=True)
 
     import cv2  # type: ignore
     import matplotlib.pyplot as plt  # type: ignore
 
+    arr_ct_l2 = open_s3_zarr_array(PHERC1203_2P4UM_CT, resolution=2)  # L2 = 9.612 um
     arr_sf_l2 = open_s3_zarr_array(PHERC1203_2P4UM_SF, resolution=0)  # L2 = 9.612 um
     arr_ct_l1 = open_s3_zarr_array(PHERC1203_2P4UM_CT, resolution=1)  # L1 = 4.806 um
     Z2, Y2, X2 = (int(v) for v in arr_sf_l2.shape)
-    print(f"Opened PHerc1203_2p4um: L2_sf={arr_sf_l2.shape} (9.612um) | L1_ct={arr_ct_l1.shape} (4.806um)", flush=True)
+    print(f"Opened PHerc1203_2p4um: L2={arr_sf_l2.shape} (9.612um) | L1_ct={arr_ct_l1.shape} (4.806um)", flush=True)
 
     m_r4, ps_r4, nm_r4 = load_vesuvius_2d_reader("domenicor046/reader-v4", "reader-v4.pth", ckpt_dir, device)
     m_a3, ps_a3, nm_a3 = load_vesuvius_2d_reader("ruiconte/argus-v3", "argus-v3.pth", ckpt_dir, device)
@@ -186,61 +169,44 @@ def main() -> None:
         y0 = max(0, min(Y2 - slab_H2, yc2 - slab_H2 // 2))
         x0 = max(0, min(X2 - slab_W2, xc2 - slab_W2 // 2))
 
-        sf_slab2 = np.asarray(arr_sf_l2[z0 : z0 + slab_D2, y0 : y0 + slab_H2, x0 : x0 + slab_W2], dtype=np.uint8)
-        loc_z = int(np.clip(zc2 - z0, 40, slab_D2 - 41))
-        loc_y = int(np.clip(yc2 - y0, 40, slab_H2 - 41))
-        loc_x = int(np.clip(xc2 - x0, 40, slab_W2 - 41))
+        ct_l2_slab = np.asarray(arr_ct_l2[z0 : z0 + slab_D2, y0 : y0 + slab_H2, x0 : x0 + slab_W2], dtype=np.uint8)
+        sf_l2_slab = np.asarray(arr_sf_l2[z0 : z0 + slab_D2, y0 : y0 + slab_H2, x0 : x0 + slab_W2], dtype=np.uint8)
+        lz2 = int(np.clip(zc2 - z0, 40, slab_D2 - 41))
+        ly2 = int(np.clip(yc2 - y0, 40, slab_H2 - 41))
+        lx2 = int(np.clip(xc2 - x0, 40, slab_W2 - 41))
 
-        # Snap to highest local surface-prediction ridge within +-24 L2 voxels
-        win = sf_slab2[loc_z, max(0, loc_y - 24) : min(slab_H2, loc_y + 25), max(0, loc_x - 24) : min(slab_W2, loc_x + 25)]
-        if win.size > 0 and int(win.max()) >= 90:
+        win = sf_l2_slab[lz2, max(0, ly2 - 24) : min(slab_H2, ly2 + 25), max(0, lx2 - 24) : min(slab_W2, lx2 + 25)]
+        if win.size > 0 and int(win.max()) >= 45:
             dy_m, dx_m = np.unravel_index(int(np.argmax(win)), win.shape)
-            loc_y = max(0, loc_y - 24) + int(dy_m)
-            loc_x = max(0, loc_x - 24) + int(dx_m)
+            ly2 = max(0, ly2 - 24) + int(dy_m)
+            lx2 = max(0, lx2 - 24) + int(dx_m)
 
-        # Estimate local tangent in Y-X plane
-        patch_sf = (sf_slab2[loc_z, max(0, loc_y - 20) : min(slab_H2, loc_y + 21), max(0, loc_x - 20) : min(slab_W2, loc_x + 21)] >= 110)
-        py, px = np.where(patch_sf)
-        if py.size >= 15:
-            pts = np.stack([py - py.mean(), px - px.mean()], axis=1).astype(np.float32)
-            _, _, vt = np.linalg.svd(pts, full_matrices=False)
-            ty, tx = float(vt[0, 0]), float(vt[0, 1])
-        else:
-            ty, tx = 0.0, 1.0
-
-        z_start2 = max(0, min(slab_D2 - u_len2, loc_z - u_len2 // 2))
-        surf_y2, surf_x2, _ = _trace_surface_subvoxel(
-            sf_slab2, (loc_z - z_start2, loc_y, loc_x), (ty, tx), u_len2, v_len2, z_start=z_start2
+        surf_l2, nrm_l2, _ct_l2, qa = trace_subvoxel_sheet_m7(
+            sf_l2_slab, ct_l2_slab, seed_zyx_local=(lz2, ly2, lx2), u_len=u_len2, v_len=v_len2
         )
-        qa = _compute_unwrap_qa(surf_y2, surf_x2, sf_slab2, z_start2)
-        del sf_slab2
+        flat_l2 = compute_flat_jacobian_mask_m7(surf_l2)
+        del ct_l2_slab, sf_l2_slab
         gc.collect()
 
         # Extract EXACT 7.91um SV17 directly from L1 (4.806um) CT!
-        sv17, ct_mid = _extract_sv17_exact_7p91um(arr_ct_l1, z0, y0, x0, surf_y2, surf_x2, z_start2)
+        sv17, ct_mid, flat_t = _extract_sv17_exact_7p91um(arr_ct_l1, z0, y0, x0, surf_l2, nrm_l2, flat_l2)
         H, W = ct_mid.shape
         area_cm2 = (H * 7.91e-4) * (W * 7.91e-4)
 
-        r4_f = predict_2d_reader(m_r4, sv17, ps_r4, nm_r4, device)
-        r4_r = predict_2d_reader(m_r4, sv17[::-1].copy(), ps_r4, nm_r4, device)
-        a3_f = predict_2d_reader(m_a3, sv17, ps_a3, nm_a3, device)
-        a3_r = predict_2d_reader(m_a3, sv17[::-1].copy(), ps_a3, nm_a3, device)
+        r4_f, r4_r = infer_2d_reader_both_directions(m_r4, sv17, ps_r4, nm_r4, device=device, amp_dtype=amp_dtype)
+        a3_f, a3_r = infer_2d_reader_both_directions(m_a3, sv17, ps_a3, nm_a3, device=device, amp_dtype=amp_dtype)
         del sv17
         gc.collect()
 
-        pm = np.zeros((H, W), dtype=bool)
-        pm[40:-40, 40:-40] = True
-        solid_m = pm & (ct_mid >= 35.0)
+        solid_m = flat_t & (ct_mid >= 35)
         if int(solid_m.sum()) < 5000:
-            solid_m = pm
+            solid_m = np.ones((H, W), dtype=bool)
 
+        r4_b, r4_dir, r4_p995, r4_pol = _pick_best_2d_dir(r4_f, r4_r, solid_m, ct_mid)
+        a3_b, a3_dir, a3_p995, a3_pol = _pick_best_2d_dir(a3_f, a3_r, solid_m, ct_mid)
         r4_fp, r4_rp = float(np.percentile(r4_f[solid_m], 99.5)), float(np.percentile(r4_r[solid_m], 99.5))
-        r4_b, r4_dir = (r4_f, "fwd") if r4_fp >= r4_rp else (r4_r, "rev")
-        r4_p995, r4_med, r4_pol = max(r4_fp, r4_rp), float(np.median(r4_b[solid_m])), abs(r4_fp - r4_rp)
-
-        a3_fp, a3_rp = float(np.percentile(a3_f[solid_m], 99.5)), float(np.percentile(a3_r[solid_m], 99.5))
-        a3_b, a3_dir = (a3_f, "fwd") if a3_fp >= a3_rp else (a3_r, "rev")
-        a3_p995, a3_med, a3_pol = max(a3_fp, a3_rp), float(np.median(a3_b[solid_m])), abs(a3_fp - a3_rp)
+        r4_med = float(np.median(r4_b[solid_m]))
+        a3_med = float(np.median(a3_b[solid_m]))
 
         cons = 0.5 * r4_b + 0.5 * a3_b
         cons_p995 = float(np.percentile(cons[solid_m], 99.5))
@@ -271,7 +237,6 @@ def main() -> None:
         axes[1, 1].imshow(cons, cmap="gray", vmin=max(0.05, cons_med - 0.05), vmax=max(0.55, cons_p995))
         axes[1, 1].set_title(f"50/50 R4+A3 Consensus | p995={cons_p995:.3f} med={cons_med:.2f} r={r_ra:+.2f}", fontsize=9, fontweight="bold")
 
-        # Contrast-stretched inverted ("black ink on white papyrus") view for instant Greek letter legibility!
         inv = np.clip((cons - cons_med) / max(0.15, cons_p995 - cons_med), 0.0, 1.0)
         axes[1, 2].imshow(1.0 - inv, cmap="gray", vmin=0.0, vmax=1.0)
         axes[1, 2].set_title("Inverted Ink View (Black Ink on White)", fontsize=9, fontweight="bold")
@@ -299,7 +264,6 @@ def main() -> None:
             flush=True,
         )
 
-    # Save 6-row contact sheet!
     fig_c, ax_c = plt.subplots(len(thumbs), 2, figsize=(11, 3.6 * len(thumbs)), dpi=125)
     for ri, (tag, tct, tco, sub) in enumerate(thumbs):
         lo, hi = np.percentile(tct[tct > 0], [2, 98]) if np.any(tct > 0) else (0, 200)
