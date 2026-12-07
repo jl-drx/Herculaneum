@@ -207,6 +207,33 @@ class TestColabRuntimeAndCatalog(unittest.TestCase):
             self.assertEqual(cert["gate1_zero_leakage"]["status"], "PASS")
             self.assertTrue(cert_path.exists())
 
+    def test_pr2857_dynamic_crop_guard_and_concentric_subcrop(self) -> None:
+        from herculaneum_v2.plinius_submit import center_subcrop_3d, resolve_pr2857_crop_side
+
+        # 224^3 fits cleanly at 8.64 um (1.935 mm) and 9.60 um (2.150 mm) <= 2.50 mm
+        s96, mm96 = resolve_pr2857_crop_side(224, 9.6)
+        self.assertEqual(s96, 224)
+        self.assertAlmostEqual(mm96, 2.1504, places=4)
+
+        # Coarser 12.0 um scan automatically steps down from 224 -> 192 (2.304 mm <= 2.50 mm)
+        s12, mm12 = resolve_pr2857_crop_side(224, 12.0)
+        self.assertEqual(s12, 192)
+        self.assertLessEqual(mm12, 2.50)
+
+        # Concentric subcrop extracts exact centered region strictly inside single 224^3 crop
+        class _DummyCube:
+            shape = (224, 224, 224)
+
+            def __getitem__(self, item: tuple[slice, slice, slice]) -> tuple[slice, slice, slice]:
+                return item
+
+        sl128 = center_subcrop_3d(_DummyCube(), 128)
+        self.assertEqual(sl128, (slice(48, 176), slice(48, 176), slice(48, 176)))
+        sl160 = center_subcrop_3d(_DummyCube(), 160)
+        self.assertEqual(sl160, (slice(32, 192), slice(32, 192), slice(32, 192)))
+        with self.assertRaises(ValueError):
+            center_subcrop_3d(_DummyCube(), 256)
+
 
 if __name__ == "__main__":
     unittest.main()

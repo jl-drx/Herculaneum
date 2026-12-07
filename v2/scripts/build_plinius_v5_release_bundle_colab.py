@@ -91,8 +91,8 @@ def _detailed_eval(logits: np.ndarray, y: np.ndarray, cls: np.ndarray, sc: np.nd
             "n_ink": int(pos_m.sum()),
             "n_no_ink": int(no_m.sum()),
             "n_off_recto": int(off_m.sum()),
-            "ap": round(float(reg.average_precision or 0.0), 4),
-            "roc_auc": round(float(reg.roc_auc or 0.0), 4),
+            "ap": round(float(reg.ap or 0.0), 4),
+            "roc_auc": round(float(reg.auc or 0.0), 4),
             "no_ink_fpr_at_05": round(float(fpr05), 4) if fpr05 is not None else None,
             "fpr_at_80_recall": fpr80,
             "anti_bleed_ratio": round(float(ab["recto_to_neighbor_ratio"]), 3) if ab else None,
@@ -592,50 +592,74 @@ def main() -> None:
     train_manifest = build_training_data_manifest(splits_p3, splits_p5, splits_160, cache_dir, release_dir / "TRAINING_DATA_MANIFEST.json")
     print(f"[audit] Saved TRAINING_DATA_MANIFEST.json | reserved_regions_touched={train_manifest['reserved_regions_touched_in_training']} (PASS)")
 
-    # 3. Exact Per-Scroll Unseen Benchmark Audit (B0 vs v3 vs v5 on PHerc0814 & PHerc0009B individually!)
+    # 3. Exact Per-Scroll Unseen Benchmark Audit (B0 vs v5 on PHerc0814 & PHerc0009B individually!)
     sm = load_stos_model_module("/content/villa")
     stos_ckpt = ckpt_dir / FRONTIER_MODELS["stos"].filename
     dino_ckpt = ckpt_dir / FRONTIER_MODELS["dinovol_9p6um"].filename
 
-    mv, mb = {}, {}
-    m_b0, _ = sm.load_checkpoint(stos_ckpt, weights="teacher", device=device)
-    m_b0.eval()
-    _, rv_b0 = evaluate_stos_with_tta(m_b0, sm, splits_p3["val"], device=device, amp_dtype=amp_dtype, use_8x_tta=True)
-    _, rb_b0 = evaluate_stos_with_tta(m_b0, sm, splits_p3["val_bleed"], device=device, amp_dtype=amp_dtype, use_8x_tta=True)
-    mv["b0"], mb["b0"] = rv_b0["logits"], rb_b0["logits"]
-    del m_b0
-    torch.cuda.empty_cache()
-
-    sb, _ = sm.load_checkpoint(stos_ckpt, weights="teacher", device=device)
-    m_h = PliniusV2Model(sb, skip_channels=24).to(device)
-    m_h.load_state_dict(torch.load(release_dir / "plinius_hires_fs2_v4_160.pt", map_location="cpu", weights_only=False)["plinius_v2_state"], strict=True)
-    m_h.eval()
-    for tag, va, vb in [("h160", splits_160["val"], splits_160["val_bleed"]), ("h192", va_192, vb_192), ("h224", va_224, vb_224)]:
-        _, rv = evaluate_plinius_v2_with_tta(m_h, sm, va, device=device, amp_dtype=amp_dtype, use_8x_tta=True)
-        _, rb = evaluate_plinius_v2_with_tta(m_h, sm, vb, device=device, amp_dtype=amp_dtype, use_8x_tta=True)
-        mv[tag], mb[tag] = rv["logits"], rb["logits"]
-    del m_h, sb
-    torch.cuda.empty_cache()
-
-    m_p, _ = sm.load_checkpoint(stos_ckpt, weights="teacher", device=device)
-    m_p.load_state_dict(torch.load(release_dir / "plinius_p3b_stos_fs4.pt", map_location="cpu", weights_only=False)["stos_state"], strict=True)
-    m_p.eval()
-    _, rv = evaluate_stos_with_tta(m_p, sm, va_224, device=device, amp_dtype=amp_dtype, use_8x_tta=True)
-    _, rb = evaluate_stos_with_tta(m_p, sm, vb_224, device=device, amp_dtype=amp_dtype, use_8x_tta=True)
-    mv["p224"], mb["p224"] = rv["logits"], rb["logits"]
-    del m_p
-    torch.cuda.empty_cache()
-
-    for tag, fn_pt, n_blk in [("d3s1", "plinius_dino_9p6um_v3_s1.pt", 3), ("d2", "plinius_dino_9p6um_v2.pt", 2), ("d3s3", "plinius_dino_9p6um_v3_s3.pt", 3)]:
-        ld = load_dinovol_backbone(dino_ckpt, device=device, villa_root="/content/villa", spatial_shape=(128, 128, 128), freeze=True, load_dense_head=True)
-        md = PliniusDino9p6V2Model(ld, unfreeze_last_blocks=n_blk).to(device)
-        md.load_state_dict(torch.load(release_dir / fn_pt, map_location="cpu", weights_only=False)["trainable_state"], strict=False)
-        md.eval()
-        _, rv = evaluate_plinius_dino_v2(md, splits_p3["val"], device=device, amp_dtype=amp_dtype, use_8x_tta=True)
-        _, rb = evaluate_plinius_dino_v2(md, splits_p3["val_bleed"], device=device, amp_dtype=amp_dtype, use_8x_tta=True)
-        mv[tag], mb[tag] = rv["logits"], rb["logits"]
-        del md, ld
+    logit_cache = cache_dir / "audit_v5_eval_logits.npz"
+    if logit_cache.exists():
+        z = np.load(logit_cache, allow_pickle=True)
+        mv = {k: z[f"mv_{k}"] for k in ("b0", "h160", "h192", "h224", "p224", "d3s1", "d2", "d3s3")}
+        mb = {k: z[f"mb_{k}"] for k in ("b0", "h160", "h192", "h224", "p224", "d3s1", "d2", "d3s3")}
+        rv_meta = {"y": z["rv_y"], "cls": z["rv_cls"], "scroll": z["rv_scroll"]}
+        rb_meta = {"y": z["rb_y"], "cls": z["rb_cls"], "scroll": z["rb_scroll"]}
+        print(f"[audit] Loaded cached 8x TTA audit logits from {logit_cache}")
+    else:
+        mv, mb = {}, {}
+        ta = time.time()
+        m_b0, _ = sm.load_checkpoint(stos_ckpt, weights="teacher", device=device)
+        m_b0.eval()
+        _, rv_b0 = evaluate_stos_with_tta(m_b0, sm, splits_p3["val"], device=device, amp_dtype=amp_dtype, use_8x_tta=True)
+        _, rb_b0 = evaluate_stos_with_tta(m_b0, sm, splits_p3["val_bleed"], device=device, amp_dtype=amp_dtype, use_8x_tta=True)
+        mv["b0"], mb["b0"] = rv_b0["logits"], rb_b0["logits"]
+        rv_meta = {"y": rv_b0["y"], "cls": rv_b0["cls"], "scroll": rv_b0["scroll"]}
+        rb_meta = {"y": rb_b0["y"], "cls": rb_b0["cls"], "scroll": rb_b0["scroll"]}
+        del m_b0
         torch.cuda.empty_cache()
+        print(f"  [audit] b0 done ({time.time()-ta:.1f}s)")
+
+        sb, _ = sm.load_checkpoint(stos_ckpt, weights="teacher", device=device)
+        m_h = PliniusV2Model(sb, skip_channels=24).to(device)
+        m_h.load_state_dict(torch.load(release_dir / "plinius_hires_fs2_v4_160.pt", map_location="cpu", weights_only=False)["plinius_v2_state"], strict=True)
+        m_h.eval()
+        for tag, va, vb in [("h160", splits_160["val"], splits_160["val_bleed"]), ("h192", va_192, vb_192), ("h224", va_224, vb_224)]:
+            ta = time.time()
+            _, rv = evaluate_plinius_v2_with_tta(m_h, sm, va, device=device, amp_dtype=amp_dtype, use_8x_tta=True)
+            _, rb = evaluate_plinius_v2_with_tta(m_h, sm, vb, device=device, amp_dtype=amp_dtype, use_8x_tta=True)
+            mv[tag], mb[tag] = rv["logits"], rb["logits"]
+            print(f"  [audit] {tag} done ({time.time()-ta:.1f}s)")
+        del m_h, sb
+        torch.cuda.empty_cache()
+
+        ta = time.time()
+        m_p, _ = sm.load_checkpoint(stos_ckpt, weights="teacher", device=device)
+        m_p.load_state_dict(torch.load(release_dir / "plinius_p3b_stos_fs4.pt", map_location="cpu", weights_only=False)["stos_state"], strict=True)
+        m_p.eval()
+        _, rv = evaluate_stos_with_tta(m_p, sm, va_224, device=device, amp_dtype=amp_dtype, use_8x_tta=True)
+        _, rb = evaluate_stos_with_tta(m_p, sm, vb_224, device=device, amp_dtype=amp_dtype, use_8x_tta=True)
+        mv["p224"], mb["p224"] = rv["logits"], rb["logits"]
+        del m_p
+        torch.cuda.empty_cache()
+        print(f"  [audit] p224 done ({time.time()-ta:.1f}s)")
+
+        for tag, fn_pt, n_blk in [("d3s1", "plinius_dino_9p6um_v3_s1.pt", 3), ("d2", "plinius_dino_9p6um_v2.pt", 2), ("d3s3", "plinius_dino_9p6um_v3_s3.pt", 3)]:
+            ta = time.time()
+            ld = load_dinovol_backbone(dino_ckpt, device=device, villa_root="/content/villa", spatial_shape=(128, 128, 128), freeze=True, load_dense_head=True)
+            md = PliniusDino9p6V2Model(ld, unfreeze_last_blocks=n_blk).to(device)
+            md.load_state_dict(torch.load(release_dir / fn_pt, map_location="cpu", weights_only=False)["trainable_state"], strict=False)
+            md.eval()
+            _, rv = evaluate_plinius_dino_v2(md, splits_p3["val"], device=device, amp_dtype=amp_dtype, use_8x_tta=True)
+            _, rb = evaluate_plinius_dino_v2(md, splits_p3["val_bleed"], device=device, amp_dtype=amp_dtype, use_8x_tta=True)
+            mv[tag], mb[tag] = rv["logits"], rb["logits"]
+            del md, ld
+            torch.cuda.empty_cache()
+            print(f"  [audit] {tag} done ({time.time()-ta:.1f}s)")
+
+        save_dict = {f"mv_{k}": v for k, v in mv.items()}
+        save_dict.update({f"mb_{k}": v for k, v in mb.items()})
+        save_dict.update({"rv_y": rv_meta["y"], "rv_cls": rv_meta["cls"], "rv_scroll": rv_meta["scroll"], "rb_y": rb_meta["y"], "rb_cls": rb_meta["cls"], "rb_scroll": rb_meta["scroll"]})
+        np.savez_compressed(logit_cache, **save_dict)
 
     lg_v5_b = 0.32 * mv["d3s1"] + 0.13 * mv["d2"] + 0.10 * mv["d3s3"] + 0.15 * mv["h160"] + 0.15 * mv["h224"] + 0.15 * mv["p224"]
     lb_v5_b = 0.32 * mb["d3s1"] + 0.13 * mb["d2"] + 0.10 * mb["d3s3"] + 0.15 * mb["h160"] + 0.15 * mb["h224"] + 0.15 * mb["p224"]
@@ -644,16 +668,16 @@ def main() -> None:
 
     audit = {
         "B0_official_stos": {
-            "val": _detailed_eval(mv["b0"], rv_b0["y"], rv_b0["cls"], rv_b0["scroll"]),
-            "val_bleed": _detailed_eval(mb["b0"], rb_b0["y"], rb_b0["cls"], rb_b0["scroll"]),
+            "val": _detailed_eval(mv["b0"], rv_meta["y"], rv_meta["cls"], rv_meta["scroll"]),
+            "val_bleed": _detailed_eval(mb["b0"], rb_meta["y"], rb_meta["cls"], rb_meta["scroll"]),
         },
         "Plinius_3D_v5_MultiScale_B": {
-            "val": _detailed_eval(lg_v5_b, rv_b0["y"], rv_b0["cls"], rv_b0["scroll"]),
-            "val_bleed": _detailed_eval(lb_v5_b, rb_b0["y"], rb_b0["cls"], rb_b0["scroll"]),
+            "val": _detailed_eval(lg_v5_b, rv_meta["y"], rv_meta["cls"], rv_meta["scroll"]),
+            "val_bleed": _detailed_eval(lb_v5_b, rb_meta["y"], rb_meta["cls"], rb_meta["scroll"]),
         },
         "Plinius_3D_v5_TriFOV": {
-            "val": _detailed_eval(lg_v5_t, rv_b0["y"], rv_b0["cls"], rv_b0["scroll"]),
-            "val_bleed": _detailed_eval(lb_v5_t, rb_b0["y"], rb_b0["cls"], rb_b0["scroll"]),
+            "val": _detailed_eval(lg_v5_t, rv_meta["y"], rv_meta["cls"], rv_meta["scroll"]),
+            "val_bleed": _detailed_eval(lb_v5_t, rb_meta["y"], rb_meta["cls"], rb_meta["scroll"]),
         },
     }
     (release_dir / "PER_SCROLL_AUDIT_V5.json").write_text(json.dumps(audit, indent=2), encoding="utf-8")

@@ -20,6 +20,27 @@ from .leakage_guard import ALLOWED_DINOVOL_REPOS, GRAND_PRIZE_2027_VOLUMES, Leak
 MAX_PHYSICAL_CROP_MM_PR2857: float = 2.5
 
 
+def resolve_pr2857_crop_side(requested_side: int, spacing_um: float) -> tuple[int, float]:
+    """Return the largest multiple-of-32 crop side <= requested_side strictly within PR #2857 <= 2.50 mm."""
+    side = int(requested_side)
+    while side > 128 and (side * float(spacing_um)) / 1000.0 > MAX_PHYSICAL_CROP_MM_PR2857:
+        side -= 32
+    manifest = PliniusV3Manifest(crop_side_voxels=side, max_voxel_spacing_um=float(spacing_um))
+    crop_mm = manifest.assert_pr2857_compliant(float(spacing_um))
+    return side, crop_mm
+
+
+def center_subcrop_3d(cube: Any, target_side: int) -> Any:
+    """Extract an exact concentric sub-cube strictly inside a single <= 2.50 mm PR #2857 crop."""
+    s = int(cube.shape[0])
+    if tuple(cube.shape) != (s, s, s):
+        raise ValueError(f"Expected cubic crop, got shape {tuple(cube.shape)}")
+    if target_side <= 0 or target_side > s or (s - target_side) % 2 != 0:
+        raise ValueError(f"Invalid concentric subcrop target_side={target_side} for cube side={s}")
+    o = (s - target_side) // 2
+    return cube[o : o + target_side, o : o + target_side, o : o + target_side]
+
+
 @dataclass(frozen=True)
 class PliniusV3MemberSpec:
     name: str

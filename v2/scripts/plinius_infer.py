@@ -54,7 +54,11 @@ if str(SCRIPTS_DIR) not in sys.path:
 from herculaneum_v2.catalog import FRONTIER_MODELS
 from herculaneum_v2.colab_runtime import select_gpu_profile
 from herculaneum_v2.dinovol_loader import load_dinovol_backbone
-from herculaneum_v2.plinius_submit import MAX_PHYSICAL_CROP_MM_PR2857, PliniusV3Manifest
+from herculaneum_v2.plinius_submit import (
+    MAX_PHYSICAL_CROP_MM_PR2857,
+    center_subcrop_3d as _center_subcrop,
+    resolve_pr2857_crop_side,
+)
 from herculaneum_v2.plinius_v2 import PliniusV2Model
 from herculaneum_v2.stos_runner import load_stos_model_module
 from herculaneum_v2.train_dinostos import open_s3_zarr_array
@@ -69,14 +73,7 @@ RELEASE_FILENAMES: dict[str, str] = {
 }
 
 
-def resolve_pr2857_crop_side(requested_side: int, spacing_um: float) -> tuple[int, float]:
-    """Return the largest multiple-of-32 crop side <= requested_side strictly within PR #2857 <= 2.50 mm."""
-    side = int(requested_side)
-    while side > 128 and (side * float(spacing_um)) / 1000.0 > MAX_PHYSICAL_CROP_MM_PR2857:
-        side -= 32
-    manifest = PliniusV3Manifest(crop_side_voxels=side, max_voxel_spacing_um=float(spacing_um))
-    crop_mm = manifest.assert_pr2857_compliant(float(spacing_um))
-    return side, crop_mm
+# `resolve_pr2857_crop_side` and `_center_subcrop` are imported from `herculaneum_v2.plinius_submit` (unit-tested).
 
 
 def _ensure_hf_ckpt(pin_key: str, ckpt_dir: Path) -> Path:
@@ -141,12 +138,7 @@ def _tile_starts(span: int, crop_side: int, step_size: int) -> list[int]:
     return s
 
 
-def _center_subcrop(cube: np.ndarray, target_side: int) -> np.ndarray:
-    """Extract an exact concentric sub-cube strictly inside a single <= 2.50 mm PR #2857 crop."""
-    s = cube.shape[0]
-    assert cube.shape == (s, s, s) and target_side <= s
-    o = (s - target_side) // 2
-    return cube[o : o + target_side, o : o + target_side, o : o + target_side]
+# `_center_subcrop` imported above from `herculaneum_v2.plinius_submit`.
 
 
 class PliniusV5Engine:
