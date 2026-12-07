@@ -51,7 +51,7 @@ def _robust_mad_normalize(patch_zyx: np.ndarray, p_lo: float = 1.0, p_hi: float 
     med = float(np.median(x))
     mad = float(np.median(np.abs(x - med)))
     scale = max(1.4826 * mad, float(np.std(x)), 1e-5)
-    return (x - med) / scale
+    return ((x - med) / scale).astype(np.float32)
 
 
 def _hann_2d(h: int, w: int) -> np.ndarray:
