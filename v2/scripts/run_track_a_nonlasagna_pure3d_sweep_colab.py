@@ -48,6 +48,17 @@ from run_track_a_v7_tri_consensus_reader_v4_colab import (  # type: ignore
 )
 
 
+def _open_s3_zarr_retry(url: str, resolution: int, retries: int = 4) -> Any:
+    last_exc: Exception | None = None
+    for attempt in range(retries):
+        try:
+            return open_s3_zarr_array(url, resolution=resolution)
+        except Exception as exc:
+            last_exc = exc
+            time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"Failed opening {url} res={resolution} after {retries} attempts: {last_exc}")
+
+
 def _sample_papyrus_cubes_for_scroll(arr_ct_l2: Any, Z: int, Y: int, X: int, z_fracs: tuple[float, ...] = (0.28, 0.50, 0.72), n_per_z: int = 6) -> list[tuple[int, int, int]]:
     """Auto-locate clean mid-radius papyrus 128^3 cube origins across 3 Z heights (avoids air & bright minerals)."""
     origins: list[tuple[int, int, int]] = []
@@ -159,12 +170,16 @@ def main() -> None:
     stage1_winners: list[dict[str, Any]] = []
     for tgt in targets:
         ts = time.time()
-        assets = fetch_live_scroll_assets(tgt.scroll, tgt.volume_id)
-        vol_url = assets["volume_assets"]["ome-zarr"][0].rstrip("/")
-        arr_ct = open_s3_zarr_array(vol_url, resolution=0)
-        arr_ct_l2 = open_s3_zarr_array(vol_url, resolution=2)
-        Z, Y, X = tgt.shape_zyx
-        origins = _sample_papyrus_cubes_for_scroll(arr_ct_l2, Z, Y, X, z_fracs=(0.28, 0.50, 0.72), n_per_z=6)
+        try:
+            assets = fetch_live_scroll_assets(tgt.scroll, tgt.volume_id)
+            vol_url = assets["volume_assets"]["ome-zarr"][0].rstrip("/")
+            arr_ct = _open_s3_zarr_retry(vol_url, resolution=0)
+            arr_ct_l2 = _open_s3_zarr_retry(vol_url, resolution=2)
+            Z, Y, X = tgt.shape_zyx
+            origins = _sample_papyrus_cubes_for_scroll(arr_ct_l2, Z, Y, X, z_fracs=(0.28, 0.50, 0.72), n_per_z=6)
+        except Exception as exc:
+            print(f"  [Stage 1 {tgt.scroll:10s}] S3 open error (skipping): {exc}")
+            continue
 
         scored: list[dict[str, Any]] = []
         with torch.no_grad():
@@ -220,7 +235,7 @@ def main() -> None:
         y0 = ((max(32, min(cy - slab_H // 2, Y - slab_H - 32))) // 4) * 4
         x0 = ((max(32, min(cx - slab_W // 2, X - slab_W - 32))) // 4) * 4
 
-        arr_ct = open_s3_zarr_array(win["vol_url"], resolution=0)
+        arr_ct = _open_s3_zarr_retry(win["vol_url"], resolution=0)
         ct_slab = np.asarray(arr_ct[z0 : z0 + slab_D, y0 : y0 + slab_H, x0 : x0 + slab_W], dtype=np.uint8)
         prob_v5, crop_mm, _ = infer_plinius_volume(ct_slab, mode="v5", spacing_um=tgt.pixel_size_um, output_stride=2, engine=engine)
 
