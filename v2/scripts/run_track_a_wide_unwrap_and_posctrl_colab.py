@@ -192,7 +192,7 @@ def _trace_smooth_2d_sheet(
             ],
             axis=0,
         )
-        ct_sheet += map_coordinates(ct_slab.astype(np.float32), coords, order=1, mode="nearest") / 3.0
+        ct_sheet += map_coordinates(ct_slab, coords, order=1, mode="nearest", output=np.float32) / 3.0
 
     return surf_zyx, surf_nrm, ct_sheet
 

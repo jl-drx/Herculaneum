@@ -187,7 +187,7 @@ def _extract_17_layer_surface_volume(ct_slab: np.ndarray, surf_zyx: np.ndarray, 
             ],
             axis=0,
         )
-        sv[k] = np.clip(np.round(map_coordinates(ct_slab.astype(np.float32), coords, order=1, mode="nearest")), 0, 255).astype(np.uint8)
+        sv[k] = map_coordinates(ct_slab, coords, order=1, mode="nearest", output=np.uint8)
     return sv
 
 

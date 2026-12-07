@@ -153,9 +153,9 @@ def main() -> None:
 
     guard = LeakageGuard()
     target_map = {t.scroll: t for t in TARGET_SCROLLS}
-    # Giant panoramic slab: ~11.4 x 13.8 mm sheet!
-    slab_D, slab_H, slab_W = 1280, 1536, 1536
-    u_len, v_len = 1152, 1408
+    # Memory-safe panoramic slab (~9.6 x 12.0 mm sheet, <2.0 GB uint8 CT, zero float32 copy!)
+    slab_D, slab_H, slab_W = 1088, 1344, 1344
+    u_len, v_len = 1024, 1280
     records: list[dict[str, Any]] = []
     import matplotlib.pyplot as plt  # type: ignore
     from scipy.ndimage import zoom  # type: ignore
