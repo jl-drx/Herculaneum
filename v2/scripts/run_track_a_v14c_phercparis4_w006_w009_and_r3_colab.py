@@ -66,26 +66,34 @@ def _sample_v3_2p4um_along_l1_sheet(
     arr_v3_l0: Any,
     surf_world_l1: np.ndarray,
     surf_nrm_l1: np.ndarray,
+    strip_rows: int = 192,
 ) -> np.ndarray:
-    """Sample official 2.4 um ink3d-v3-78k-fullsup directly onto a 4.8 um traced sheet (in 2x world coords)."""
+    """Sample official 2.4 um ink3d-v3-78k-fullsup in low-RAM Z-strips (<250 MB peak!) onto an L1 sheet."""
     Z0, Y0, X0 = (int(v) for v in arr_v3_l0.shape)
-    zmin = max(0, int(np.floor(surf_world_l1[:, :, 0].min() * 2.0)) - 6)
-    zmax = min(Z0, int(np.ceil(surf_world_l1[:, :, 0].max() * 2.0)) + 7)
-    ymin = max(0, int(np.floor(surf_world_l1[:, :, 1].min() * 2.0)) - 12)
-    ymax = min(Y0, int(np.ceil(surf_world_l1[:, :, 1].max() * 2.0)) + 13)
-    xmin = max(0, int(np.floor(surf_world_l1[:, :, 2].min() * 2.0)) - 12)
-    xmax = min(X0, int(np.ceil(surf_world_l1[:, :, 2].max() * 2.0)) + 13)
-    est_bytes = (zmax - zmin) * (ymax - ymin) * (xmax - xmin)
-    st = 2 if est_bytes > 900_000_000 else 1
-    sub = np.asarray(arr_v3_l0[zmin:zmax:st, ymin:ymax:st, xmin:xmax:st], dtype=np.uint8)
-    Ds, Hs, Ws = sub.shape
-    out = np.zeros(surf_world_l1.shape[:2], dtype=np.float32)
-    zz = np.clip(np.rint((surf_world_l1[:, :, 0] * 2.0 - zmin) / st).astype(np.int32), 0, Ds - 1)
-    for dn in (-4.0, -2.0, 0.0, 2.0, 4.0):
-        yy = np.clip(np.rint((surf_world_l1[:, :, 1] * 2.0 + dn * surf_nrm_l1[:, :, 0] - ymin) / st).astype(np.int32), 0, Hs - 1)
-        xx = np.clip(np.rint((surf_world_l1[:, :, 2] * 2.0 + dn * surf_nrm_l1[:, :, 1] - xmin) / st).astype(np.int32), 0, Ws - 1)
-        np.maximum(out, sub[zz, yy, xx].astype(np.float32) / 255.0, out=out)
-    del sub
+    U, V = surf_world_l1.shape[:2]
+    out = np.zeros((U, V), dtype=np.float32)
+    for r0 in range(0, U, strip_rows):
+        r1 = min(U, r0 + strip_rows)
+        sw = surf_world_l1[r0:r1]
+        sn = surf_nrm_l1[r0:r1]
+        zmin = max(0, int(np.floor(sw[:, :, 0].min() * 2.0)) - 6)
+        zmax = min(Z0, int(np.ceil(sw[:, :, 0].max() * 2.0)) + 7)
+        ymin = max(0, int(np.floor(sw[:, :, 1].min() * 2.0)) - 12)
+        ymax = min(Y0, int(np.ceil(sw[:, :, 1].max() * 2.0)) + 13)
+        xmin = max(0, int(np.floor(sw[:, :, 2].min() * 2.0)) - 12)
+        xmax = min(X0, int(np.ceil(sw[:, :, 2].max() * 2.0)) + 13)
+        est_bytes = max(1, (zmax - zmin) * (ymax - ymin) * (xmax - xmin))
+        st = max(2, int(np.ceil((est_bytes / 280_000_000.0) ** (1.0 / 3.0))))
+        sub = np.asarray(arr_v3_l0[zmin:zmax:st, ymin:ymax:st, xmin:xmax:st], dtype=np.uint8)
+        Ds, Hs, Ws = sub.shape
+        strip_out = np.zeros((r1 - r0, V), dtype=np.float32)
+        zz = np.clip(np.rint((sw[:, :, 0] * 2.0 - zmin) / st).astype(np.int32), 0, Ds - 1)
+        for dn in (-4.0, -2.0, 0.0, 2.0, 4.0):
+            yy = np.clip(np.rint((sw[:, :, 1] * 2.0 + dn * sn[:, :, 0] - ymin) / st).astype(np.int32), 0, Hs - 1)
+            xx = np.clip(np.rint((sw[:, :, 2] * 2.0 + dn * sn[:, :, 1] - xmin) / st).astype(np.int32), 0, Ws - 1)
+            np.maximum(strip_out, sub[zz, yy, xx].astype(np.float32) / 255.0, out=strip_out)
+        out[r0:r1] = strip_out
+        del sub
     return out
 
 
@@ -96,59 +104,72 @@ def _expand_lower_target(
     x2: int,
     u_len: int,
     v_len: int,
+    use_l2: bool,
     arr_ct_l1: Any,
     arr_recto_l1: Any,
     arr_v12a_l1: Any,
+    arr_ct_l2: Any,
+    arr_recto_l2: Any,
+    arr_v12a_l2: Any,
     arr_v3_l0: Any,
     out_dir: Path,
 ) -> dict[str, Any]:
-    """Trace a wide 4.8 um recto sheet + sample 4.8 um ink3d-v12A & 2.4 um ink3d-v3-78k cleanly in bounded RAM."""
+    """Trace a wide 9.6 um (L2) or crisp 4.8 um (L1) recto sheet with <2.5 GB peak RAM."""
     import matplotlib.pyplot as plt  # type: ignore
 
     ts = time.time()
-    Z1, Y1, X1 = (int(v) for v in arr_ct_l1.shape)
-    z1, y1, x1 = z2 * 2, y2 * 2, x2 * 2
+    arr_ct = arr_ct_l2 if use_l2 else arr_ct_l1
+    arr_recto = arr_recto_l2 if use_l2 else arr_recto_l1
+    arr_v12a = arr_v12a_l2 if use_l2 else arr_v12a_l1
+    ds = 2 if use_l2 else 1
+    zc, yc, xc = (z2, y2, x2) if use_l2 else (z2 * 2, y2 * 2, x2 * 2)
+    Zm, Ym, Xm = (int(v) for v in arr_ct.shape)
 
-    # Trace at 9.6 um stride-2 on L1 if huge (>1800 px) -> wait: 1536 x 1792 @ 4.8 um = 7.4 x 8.6 mm!
-    # Better: trace directly at 9.6 um (stride-2 of L1 = 1536 x 1536 px @ 9.6 um = 1.47 x 1.47 cm!!)
-    # OR trace at native 4.8 um in a 1536 x 2048 window (7.4 mm tall x 9.8 mm wide = ~350 MB slab!)
-    # Let's check slab RAM: 1600 x 1024 x 1024 uint8 = 1.6 GB -> totally fine on 12.7 GB CPU VM if we delete before next!
-    slab_D = min(u_len + 128, 1664)
-    slab_H = min(v_len + 160, 1408)
-    slab_W = min(v_len + 160, 1408)
-    # Use 2x stride on L1 (= 9.6 um/px) when u_len >= 1400 so we cover a HUGE 1.4 cm x 1.5 cm area in <350 MB RAM,
-    # then sample native 4.8 um CT + v12A + 2.4 um v3 along the traced sheet at 4.8 um!
-    ds = 2 if u_len >= 1400 else 1
-    u_ds, v_ds = u_len // ds, v_len // ds
-    sd_l1, sh_l1, sw_l1 = (u_ds + 96) * ds, (v_ds + 160) * ds, (v_ds + 160) * ds
-    z0 = max(0, min(z1 - sd_l1 // 2, Z1 - sd_l1))
-    y0 = max(0, min(y1 - sh_l1 // 2, Y1 - sh_l1))
-    x0 = max(0, min(x1 - sw_l1 // 2, X1 - sw_l1))
+    sd, sh, sw = u_len + 64, v_len + 128, v_len + 128
+    z0 = max(0, min(zc - sd // 2, Zm - sd))
+    y0 = max(0, min(yc - sh // 2, Ym - sh))
+    x0 = max(0, min(xc - sw // 2, Xm - sw))
 
-    ct_ds = np.asarray(arr_ct_l1[z0 : z0 + sd_l1 : ds, y0 : y0 + sh_l1 : ds, x0 : x0 + sw_l1 : ds], dtype=np.uint8)
-    recto_ds = np.asarray(arr_recto_l1[z0 : z0 + sd_l1 : ds, y0 : y0 + sh_l1 : ds, x0 : x0 + sw_l1 : ds], dtype=np.uint8)
-    v12_ds = np.asarray(arr_v12a_l1[z0 : z0 + sd_l1 : ds, y0 : y0 + sh_l1 : ds, x0 : x0 + sw_l1 : ds], dtype=np.uint8)
+    ct_slab = np.asarray(arr_ct[z0 : z0 + sd, y0 : y0 + sh, x0 : x0 + sw], dtype=np.uint8)
+    recto_slab = np.asarray(arr_recto[z0 : z0 + sd, y0 : y0 + sh, x0 : x0 + sw], dtype=np.uint8)
 
-    lz = int(np.clip((z1 - z0) // ds, 32, ct_ds.shape[0] - 33))
-    ly = int(np.clip((y1 - y0) // ds, 32, ct_ds.shape[1] - 33))
-    lx = int(np.clip((x1 - x0) // ds, 32, ct_ds.shape[2] - 33))
-    win = recto_ds[lz, max(0, ly - 18) : ly + 19, max(0, lx - 18) : lx + 19]
+    lz = int(np.clip(zc - z0, 24, ct_slab.shape[0] - 25))
+    ly = int(np.clip(yc - y0, 24, ct_slab.shape[1] - 25))
+    lx = int(np.clip(xc - x0, 24, ct_slab.shape[2] - 25))
+    win = recto_slab[lz, max(0, ly - 18) : ly + 19, max(0, lx - 18) : lx + 19]
     if win.size > 0 and int(win.max()) >= 50:
         dy_s, dx_s = np.unravel_index(int(np.argmax(win)), win.shape)
         ly = max(0, ly - 18) + int(dy_s)
         lx = max(0, lx - 18) + int(dx_s)
 
     surf_zyx, surf_nrm, ct_sheet, qa = trace_subvoxel_sheet_m7(
-        recto_ds, ct_ds, seed_zyx_local=(lz, ly, lx), u_len=u_ds, v_len=v_ds
+        recto_slab, ct_slab, seed_zyx_local=(lz, ly, lx), u_len=u_len, v_len=v_len
     )
-    flat_m = compute_flat_jacobian_mask_m7(surf_zyx)
-    v12_map = _max_project_along_sheet(v12_ds, surf_zyx, surf_nrm, offsets=(-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0))
+    del ct_slab, recto_slab
+    gc.collect()
 
-    # Convert traced sheet to L1 world coordinates for 2.4 um ink3d-v3 sampling!
+    flat_m = compute_flat_jacobian_mask_m7(surf_zyx)
+    # Read v12a strictly in tight bounding box of the traced sheet!
+    v_z0 = max(0, int(np.floor(surf_zyx[:, :, 0].min())) - 4) + z0
+    v_z1 = min(int(arr_v12a.shape[0]), int(np.ceil(surf_zyx[:, :, 0].max())) + 5 + z0)
+    v_y0 = max(0, int(np.floor(surf_zyx[:, :, 1].min())) - 8) + y0
+    v_y1 = min(int(arr_v12a.shape[1]), int(np.ceil(surf_zyx[:, :, 1].max())) + 9 + y0)
+    v_x0 = max(0, int(np.floor(surf_zyx[:, :, 2].min())) - 8) + x0
+    v_x1 = min(int(arr_v12a.shape[2]), int(np.ceil(surf_zyx[:, :, 2].max())) + 9 + x0)
+    v12_sub = np.asarray(arr_v12a[v_z0:v_z1, v_y0:v_y1, v_x0:v_x1], dtype=np.uint8)
+    surf_v12 = surf_zyx.copy()
+    surf_v12[:, :, 0] += float(z0 - v_z0)
+    surf_v12[:, :, 1] += float(y0 - v_y0)
+    surf_v12[:, :, 2] += float(x0 - v_x0)
+    v12_map = _max_project_along_sheet(v12_sub, surf_v12, surf_nrm, offsets=(-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0))
+    del v12_sub
+    gc.collect()
+
+    # Convert traced sheet to L1 world coordinates for 2.4 um ink3d-v3 Z-strip sampling!
     surf_world_l1 = surf_zyx.copy()
-    surf_world_l1[:, :, 0] = surf_world_l1[:, :, 0] * ds + float(z0)
-    surf_world_l1[:, :, 1] = surf_world_l1[:, :, 1] * ds + float(y0)
-    surf_world_l1[:, :, 2] = surf_world_l1[:, :, 2] * ds + float(x0)
+    surf_world_l1[:, :, 0] = (surf_world_l1[:, :, 0] + float(z0)) * ds
+    surf_world_l1[:, :, 1] = (surf_world_l1[:, :, 1] + float(y0)) * ds
+    surf_world_l1[:, :, 2] = (surf_world_l1[:, :, 2] + float(x0)) * ds
 
     v3_map = _sample_v3_2p4um_along_l1_sheet(arr_v3_l0, surf_world_l1, surf_nrm)
     cons_map = np.sqrt(np.clip(v12_map * v3_map, 0.0, 1.0)) * flat_m.astype(np.float32)
@@ -161,26 +182,22 @@ def _expand_lower_target(
     if not np.isfinite(r_v12_v3): r_v12_v3 = 0.0
 
     sp_eff = 4.8 * ds
-    h_mm = u_ds * sp_eff / 1000.0
-    w_mm = v_ds * sp_eff / 1000.0
+    h_mm = u_len * sp_eff / 1000.0
+    w_mm = v_len * sp_eff / 1000.0
 
-    # Export tifxyz at effective pitch
     export_tifxyz_mesh(out_dir / f"tifxyz_P4_{tag}", surf_world_l1, voxel_size_um=4.8, scale=0.05, uuid=f"P4_{tag}")
 
     fig, axes = plt.subplots(2, 2, figsize=(18, 16), dpi=150)
     lo_ct, hi_ct = np.percentile(ct_sheet, [2, 98])
     axes[0, 0].imshow(ct_sheet, cmap="gray", vmin=lo_ct, vmax=hi_ct)
     sb_px = int(round(5000.0 / sp_eff))
-    axes[0, 0].plot([32, 32 + sb_px], [u_ds - 32, u_ds - 32], color="#22c55e", lw=4)
-    axes[0, 0].text(32 + sb_px / 2, u_ds - 52, f"5 mm ({w_mm:.1f}x{h_mm:.1f} mm)", color="#22c55e", ha="center", fontsize=10, fontweight="bold")
+    axes[0, 0].plot([32, 32 + sb_px], [u_len - 32, u_len - 32], color="#22c55e", lw=4)
+    axes[0, 0].text(32 + sb_px / 2, u_len - 52, f"5 mm ({w_mm:.1f}x{h_mm:.1f} mm)", color="#22c55e", ha="center", fontsize=10, fontweight="bold")
     axes[0, 0].set_title(f"{tag} CT ({w_mm:.1f}x{h_mm:.1f} mm @ {sp_eff:.1f}um) | lock={qa['locked_frac']*100:.0f}% flat={qa['flat_frac']*100:.0f}%", fontsize=10, fontweight="bold")
-
     axes[0, 1].imshow(v12_map, cmap="inferno", vmin=0.0, vmax=max(0.75, v12_p995))
-    axes[0, 1].set_title(f"1) Official 4.8um ink3d-v12A | p995={v12_p995:.3f}", fontsize=10, fontweight="bold")
-
+    axes[0, 1].set_title(f"1) Official ink3d-v12A | p995={v12_p995:.3f}", fontsize=10, fontweight="bold")
     axes[1, 0].imshow(v3_map, cmap="inferno", vmin=0.0, vmax=max(0.75, v3_p995))
     axes[1, 0].set_title(f"2) Official 2.4um ink3d-v3-78k | p995={v3_p995:.3f} r(v12,v3)={r_v12_v3:+.2f}", fontsize=10, fontweight="bold")
-
     axes[1, 1].imshow(cons_map, cmap="inferno", vmin=0.0, vmax=max(0.75, cons_p995))
     axes[1, 1].set_title(f"3) Dual Consensus (v12A x v3)^0.5 | p995={cons_p995:.3f}", fontsize=10, fontweight="bold")
     for ax in axes.ravel():
@@ -191,22 +208,12 @@ def _expand_lower_target(
     png_p = out_dir / f"V14C_P4_WIDE_{tag}.png"
     fig.savefig(png_p, bbox_inches="tight")
     plt.close(fig)
-
-    del ct_ds, recto_ds, v12_ds
     gc.collect()
     rec = {
-        "tag": tag,
-        "z2": z2,
-        "y2": y2,
-        "x2": x2,
-        "size_mm": [round(w_mm, 2), round(h_mm, 2)],
-        "qa": qa,
-        "v12a_p995": round(v12_p995, 4),
-        "v3_p995": round(v3_p995, 4),
-        "cons_p995": round(cons_p995, 4),
-        "r_v12_v3": round(r_v12_v3, 4),
-        "png": png_p.name,
-        "elapsed_s": round(time.time() - ts, 1),
+        "tag": tag, "z2": z2, "y2": y2, "x2": x2, "size_mm": [round(w_mm, 2), round(h_mm, 2)],
+        "qa": qa, "v12a_p995": round(v12_p995, 4), "v3_p995": round(v3_p995, 4),
+        "cons_p995": round(cons_p995, 4), "r_v12_v3": round(r_v12_v3, 4),
+        "png": png_p.name, "elapsed_s": round(time.time() - ts, 1),
     }
     print(
         f"  [WIDE {tag:22s}] {w_mm:.1f}x{h_mm:.1f}mm | lock={qa['locked_frac']*100:.0f}% flat={qa['flat_frac']*100:.0f}% | "
@@ -239,23 +246,33 @@ def main() -> None:
     print(f"Loaded w010-027 ({ex_z1.size:,} pts) & umbilicus ({u_z1.size} pts).", flush=True)
 
     arr_ct_l1 = open_s3_zarr_array(f"{root}/PHercParis4/volumes/20260411134726-2.400um-0.2m-78keV-masked.zarr", resolution=1)
+    arr_ct_l2 = open_s3_zarr_array(f"{root}/PHercParis4/volumes/20260411134726-2.400um-0.2m-78keV-masked.zarr", resolution=2)
     arr_recto_l1 = open_s3_zarr_array(f"{root}/PHercParis4/representations/predictions/surfaces/20260411134726-surface-20260413141734-surface-recto-2um-ps256-L0-th0.45.zarr", resolution=1)
+    arr_recto_l2 = open_s3_zarr_array(f"{root}/PHercParis4/representations/predictions/surfaces/20260411134726-surface-20260413141734-surface-recto-2um-ps256-L0-th0.45.zarr", resolution=2)
     arr_v12a_l1 = open_s3_zarr_array(f"{root}/PHercParis4/representations/predictions/ink-3d/20260411134726-ink3d-20260926084000-student-v12A-25000-c7766be9-L1.zarr", resolution=0)
+    arr_v12a_l2 = open_s3_zarr_array(f"{root}/PHercParis4/representations/predictions/ink-3d/20260411134726-ink3d-20260926084000-student-v12A-25000-c7766be9-L1.zarr", resolution=1)
     arr_v3_l0 = open_s3_zarr_array(f"{root}/PHercParis4/representations/predictions/ink-3d/20260411134726-ink3d-20260428123845-v3-78k-fullsup.zarr", resolution=0)
     Z1, Y1, X1 = (int(v) for v in arr_ct_l1.shape)
 
     # ---------------- PART 1: WIDE READABLE EXPANSION OF LOWER_R3_z2332 + R1_z1926 + R5_z2206 ----------------
     print("\n--- PART 1: WIDE READABLE EXPANSIONS OF LOWER-EDGE UNSEGMENTED INK LEADS ---", flush=True)
     wide_targets = [
-        ("LOWER_R3_z2332_1p5cm", 2332, 5625, 3321, 3072, 3072),  # 14.7 x 14.7 mm!
-        ("LOWER_R3_z2332_4p8um", 2332, 5625, 3321, 1280, 1280),  # 6.1 x 6.1 mm at full native 4.8 um!
-        ("LOWER_R1_z1926_1p2cm", 1926, 5401, 3750, 2560, 2560),  # 12.3 x 12.3 mm!
-        ("LOWER_R5_z2206_1p2cm", 2206, 5555, 3833, 2560, 2560),  # 12.3 x 12.3 mm!
+        ("LOWER_R3_z2332_1p2cm", 2332, 5625, 3321, 1280, 1280, True),   # 12.3 x 12.3 mm @ 9.6 um!
+        ("LOWER_R3_z2332_4p8um", 2332, 5625, 3321, 896, 1024, False),   # 4.3 x 4.9 mm @ crisp 4.8 um!
+        ("LOWER_R1_z1926_1p1cm", 1926, 5401, 3750, 1152, 1152, True),   # 11.1 x 11.1 mm @ 9.6 um!
+        ("LOWER_R5_z2206_1p1cm", 2206, 5555, 3833, 1152, 1152, True),   # 11.1 x 11.1 mm @ 9.6 um!
     ]
     wide_recs: list[dict[str, Any]] = []
-    for tag, z2, y2, x2, ul, vl in wide_targets:
+    for tag, z2, y2, x2, ul, vl, use_l2 in wide_targets:
         try:
-            wide_recs.append(_expand_lower_target(tag, z2, y2, x2, ul, vl, arr_ct_l1, arr_recto_l1, arr_v12a_l1, arr_v3_l0, out_dir))
+            wide_recs.append(
+                _expand_lower_target(
+                    tag, z2, y2, x2, ul, vl, use_l2,
+                    arr_ct_l1, arr_recto_l1, arr_v12a_l1,
+                    arr_ct_l2, arr_recto_l2, arr_v12a_l2,
+                    arr_v3_l0, out_dir,
+                )
+            )
         except Exception as exc:
             print(f"  [WIDE {tag}] ERROR: {exc}", flush=True)
 
