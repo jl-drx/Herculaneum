@@ -108,6 +108,26 @@ def _calibrate_dino_prob(raw_logits: np.ndarray) -> np.ndarray:
     return (1.0 / (1.0 + np.exp(-np.clip(cal, -15.0, 15.0)))).astype(np.float32)
 
 
+def _open_matching_surf_zarr(surf_url: str, target_shape: tuple[int, int, int]) -> Any:
+    """Open whichever resolution level (0..3) of `surf_url` best matches `target_shape`."""
+    best_arr = None
+    best_err = 1e18
+    tz, ty, tx = target_shape
+    for res in (0, 1, 2, 3):
+        try:
+            a = open_s3_zarr_array(surf_url, resolution=res)
+            az, ay, ax = (int(v) for v in a.shape)
+            err = abs(az - tz) / max(1.0, tz) + abs(ay - ty) / max(1.0, ty) + abs(ax - tx) / max(1.0, tx)
+            if err < best_err:
+                best_err = err
+                best_arr = a
+        except Exception:
+            continue
+    if best_arr is None:
+        raise RuntimeError(f"Could not open any resolution of {surf_url}")
+    return best_arr
+
+
 def _scan_full_cross_section_3d(
     arr_ct: Any,
     arr_surf: Any,
@@ -121,7 +141,9 @@ def _scan_full_cross_section_3d(
     max_pts_per_cube: int = 384,
 ) -> tuple[np.ndarray, np.ndarray, list[dict[str, Any]]]:
     """Scan 100% of ALL wraps across one full (Y, X) axial cross-section at `zc` in low-RAM strips."""
-    Z, Y, X = (int(v) for v in arr_ct.shape)
+    Z = min(int(arr_ct.shape[0]), int(arr_surf.shape[0]))
+    Y = min(int(arr_ct.shape[1]), int(arr_surf.shape[1]))
+    X = min(int(arr_ct.shape[2]), int(arr_surf.shape[2]))
     z0 = max(0, min(zc - 64, Z - 128))
     rng = np.random.default_rng(20261207 + zc)
 
@@ -301,14 +323,17 @@ def main() -> None:
             ct_url = _pick_s3_url(assets["volume_assets"]["ome-zarr"])
             surf_url = _pick_s3_url(assets["volume_assets"]["surface-prediction-zarr"])
             arr_ct_scan = open_s3_zarr_array(ct_url, resolution=scan_res)
-            arr_sf_scan = open_s3_zarr_array(surf_url, resolution=scan_res)
+            arr_sf_scan = _open_matching_surf_zarr(surf_url, tuple(int(v) for v in arr_ct_scan.shape))
             arr_ct_unw = arr_ct_scan if unwrap_res == scan_res else open_s3_zarr_array(ct_url, resolution=unwrap_res)
-            arr_sf_unw = arr_sf_scan if unwrap_res == scan_res else open_s3_zarr_array(surf_url, resolution=unwrap_res)
+            arr_sf_unw = arr_sf_scan if unwrap_res == scan_res else _open_matching_surf_zarr(surf_url, tuple(int(v) for v in arr_ct_unw.shape))
+            print(f"  Opened ct_scan={arr_ct_scan.shape} sf_scan={arr_sf_scan.shape} | ct_unw={arr_ct_unw.shape} sf_unw={arr_sf_unw.shape}", flush=True)
         except Exception as exc:
             print(f"  [{label}] SKIP open failed: {exc}", flush=True)
             continue
 
-        Zs, Ys, Xs = (int(v) for v in arr_ct_scan.shape)
+        Zs = min(int(arr_ct_scan.shape[0]), int(arr_sf_scan.shape[0]))
+        Ys = min(int(arr_ct_scan.shape[1]), int(arr_sf_scan.shape[1]))
+        Xs = min(int(arr_ct_scan.shape[2]), int(arr_sf_scan.shape[2]))
         z_fracs = (0.22, 0.36, 0.50) if use_guard else (0.28, 0.50, 0.72)
         z_list = [int(np.clip(round(Zs * f), 128, Zs - 129)) for f in z_fracs]
 
@@ -357,7 +382,9 @@ def main() -> None:
         # ---------------- STAGE 2: TARGETED SUB-VOXEL UNWRAP ON TOP GLOWING 3D WRAPS! ----------------
         scale_unw = 2 ** (scan_res - unwrap_res)  # 1 for normal 9um scrolls; 2 for PHerc1203_2p4um (L2->L1)!
         sp_unw = native_sp * (2 ** unwrap_res)
-        Zu, Yu, Xu = (int(v) for v in arr_ct_unw.shape)
+        Zu = min(int(arr_ct_unw.shape[0]), int(arr_sf_unw.shape[0]))
+        Yu = min(int(arr_ct_unw.shape[1]), int(arr_sf_unw.shape[1]))
+        Xu = min(int(arr_ct_unw.shape[2]), int(arr_sf_unw.shape[2]))
         slab_D, slab_H, slab_W = 896, 1024, 1024
         u_len, v_len = 832, 960
 
