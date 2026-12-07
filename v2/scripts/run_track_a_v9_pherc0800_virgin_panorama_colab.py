@@ -56,12 +56,30 @@ from run_phase8c_plinius_v6_native_colab import PliniusG256V6Model, _ensure_dino
 from run_track_a_v6_megawide_champion_colab import _extract_17_layer_surface_volume  # type: ignore
 from run_track_a_v7_megawide_polarity_colab import compute_flat_jacobian_mask  # type: ignore
 from run_track_a_v7_tri_consensus_reader_v4_colab import (  # type: ignore
-    _pick_best_dir,
     infer_2d_reader_both_directions,
     load_vesuvius_2d_reader,
 )
 from run_track_a_v8_panorama_first_letters_colab import _step_to_distinct_wrap  # type: ignore
 from run_track_a_wide_unwrap_and_posctrl_colab import _trace_smooth_2d_sheet  # type: ignore
+
+
+def _pick_best_2d_dir(
+    p_fwd: np.ndarray,
+    p_rev: np.ndarray,
+    flat_m: np.ndarray,
+    ct_sheet: np.ndarray,
+) -> tuple[np.ndarray, str, float, float]:
+    """Select the higher-contrast reading face (fwd vs rev) strictly inside flat papyrus."""
+    pap = flat_m & (ct_sheet >= 65.0)
+    if int(pap.sum()) < 200:
+        pap = flat_m if int(flat_m.sum()) >= 200 else np.ones_like(flat_m, dtype=bool)
+    pf995 = float(np.percentile(p_fwd[pap], 99.5))
+    pr995 = float(np.percentile(p_rev[pap], 99.5))
+    sf = pf995 - float(np.median(p_fwd[pap]))
+    sr = pr995 - float(np.median(p_rev[pap]))
+    if sr > sf:
+        return p_rev, "rev", pr995, float(pr995 - pf995)
+    return p_fwd, "fwd", pf995, float(pf995 - pr995)
 
 
 def compute_fold_proof_metrics(surf_zyx: np.ndarray) -> dict[str, float]:
@@ -197,10 +215,10 @@ def main() -> None:
         flat_frac = float(flat_m.mean())
 
         sv17 = _extract_17_layer_surface_volume(ct_slab, surf_zyx, surf_nrm)
-        r4_fwd, r4_rev = infer_2d_reader_both_directions(m_r4, ps_r4, nm_r4, sv17, device, amp_dtype)
-        a3_fwd, a3_rev = infer_2d_reader_both_directions(m_a3, ps_a3, nm_a3, sv17, device, amp_dtype)
-        r4_best, r4_dir, r4_p995, r4_pol = _pick_best_dir(r4_fwd, r4_rev, flat_m)
-        a3_best, a3_dir, a3_p995, a3_pol = _pick_best_dir(a3_fwd, a3_rev, flat_m)
+        r4_fwd, r4_rev = infer_2d_reader_both_directions(m_r4, sv17, ps_r4, nm_r4, device=device, amp_dtype=amp_dtype)
+        a3_fwd, a3_rev = infer_2d_reader_both_directions(m_a3, sv17, ps_a3, nm_a3, device=device, amp_dtype=amp_dtype)
+        r4_best, r4_dir, r4_p995, r4_pol = _pick_best_2d_dir(r4_fwd, r4_rev, flat_m, ct_sheet)
+        a3_best, a3_dir, a3_p995, a3_pol = _pick_best_2d_dir(a3_fwd, a3_rev, flat_m, ct_sheet)
         # Correlation strictly inside flat mask
         m_idx = flat_m
         r_ra = float(np.corrcoef(r4_best[m_idx], a3_best[m_idx])[0, 1]) if int(m_idx.sum()) > 100 else 0.0
@@ -322,13 +340,18 @@ def main() -> None:
         opp_dn = -best_dn if best_dn != 0.0 else 2.5
         p3d = cv2.resize(face_probs[best_dn], (v_len, u_len), interpolation=cv2.INTER_LINEAR)
         p3d_opp = cv2.resize(face_probs[opp_dn], (v_len, u_len), interpolation=cv2.INTER_LINEAR)
-        p3d_p995 = float(np.percentile(p3d[flat_m], 99.5))
-        p3d_med = float(np.median(p3d[flat_m]))
-        p3d_pol = float(np.percentile(p3d[flat_m], 99.5) - np.percentile(p3d_opp[flat_m], 99.5))
-        r_34 = float(np.corrcoef(p3d[flat_m], r4_best[flat_m])[0, 1])
-        r_3a = float(np.corrcoef(p3d[flat_m], a3_best[flat_m])[0, 1])
+        pm = flat_m if int(flat_m.sum()) > 100 else np.ones_like(flat_m, dtype=bool)
+        p3d_p995 = float(np.percentile(p3d[pm], 99.5))
+        p3d_med = float(np.median(p3d[pm]))
+        p3d_pol = float(np.percentile(p3d[pm], 99.5) - np.percentile(p3d_opp[pm], 99.5))
+        r_34 = float(np.corrcoef(p3d[pm], r4_best[pm])[0, 1])
+        r_3a = float(np.corrcoef(p3d[pm], a3_best[pm])[0, 1])
+        if not np.isfinite(r_34):
+            r_34 = 0.0
+        if not np.isfinite(r_3a):
+            r_3a = 0.0
         tri_map = np.cbrt(np.clip(p3d * r4_best * a3_best, 0.0, 1.0)) * flat_m.astype(np.float32)
-        tri_p995 = float(np.percentile(tri_map[flat_m], 99.5))
+        tri_p995 = float(np.percentile(tri_map[pm], 99.5))
         tri_score = 100.0 * tri_p995 * (1.0 + max(0.0, r_34) + 0.5 * max(0.0, rec["r_r4_a3"]))
 
         rec_out = {
