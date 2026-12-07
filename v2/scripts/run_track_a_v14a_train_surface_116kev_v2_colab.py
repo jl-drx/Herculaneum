@@ -274,15 +274,15 @@ def main() -> None:
     meta = meta_raw.get("samples", meta_raw)
     rng = random.Random(20261207)
 
-    # 1. Build 3x larger pure-HR native 113/116 keV training corpus (~300-360 patches) + locked unseen val
+    # 1. Build ~2.7x larger pure-HR native 113/116 keV training corpus (~260-300 patches) + locked unseen val
     train_plan = [
-        ("PHerc0139", 20, 8),   # 9.362 um / 113 keV -> up to 160 patches
-        ("PHerc0500P2", 20, 8), # 9.362 um / 113 keV -> up to 160 patches
+        ("PHerc0139", 14, 8),   # 9.362 um / 113 keV -> up to 112 patches
+        ("PHerc0500P2", 14, 8), # 9.362 um / 113 keV -> up to 112 patches
         ("PHerc0343P", 8, 10),  # 8.640 um / 116 keV -> up to 80 patches (native 116 keV!)
     ]
     val_plan = [
-        ("PHerc0814", 4, 4),    # 9.362 um / 113 keV
-        ("PHerc0009B", 4, 4),   # 8.640 um / 116 keV
+        ("PHerc0814", 3, 4),    # 9.362 um / 113 keV
+        ("PHerc0009B", 3, 4),   # 8.640 um / 116 keV
         ("PHerc0841", 3, 4),    # 9.366 um / 113 keV
     ]
 
@@ -296,15 +296,22 @@ def main() -> None:
             rng.shuffle(segs)
             arr_ct = open_s3_zarr_array(NATIVE_VOLUMES_V14[scroll][0], resolution=0)
             added = 0
+            seg_done = 0
             for seg in segs[: max_segs * 2]:
                 if added >= max_segs * p_per_seg:
                     break
                 try:
+                    t_seg = time.time()
                     pts = _extract_native_sv17_patches_from_segment(arr_ct, seg, max_patches=p_per_seg, rng=rng)
                     for item in pts:
                         item["scroll"] = scroll
                         bucket.append(item)
                         added += 1
+                    seg_done += 1
+                    print(
+                        f"    [{split_name} {scroll}] seg {seg_done}/{max_segs} ({seg['sid'][:14]}): +{len(pts)} -> {added} patches ({time.time()-t_seg:.1f}s)",
+                        flush=True,
+                    )
                 except Exception as exc:
                     print(f"  [{scroll} {seg['sid']}] skip: {exc}", flush=True)
             pos_n = sum(1 for x in bucket if x["scroll"] == scroll and x["ink_frac"] >= 0.02)
