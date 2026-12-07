@@ -182,7 +182,10 @@ def build_training_data_manifest(
             {"repo_id": FRONTIER_MODELS["stos"].repo_id, "filename": FRONTIER_MODELS["stos"].filename},
             {"repo_id": FRONTIER_MODELS["dinovol_9p6um"].repo_id, "filename": FRONTIER_MODELS["dinovol_9p6um"].filename},
         ],
-        "reserved_grand_prize_2027_volumes_checked": sorted(GRAND_PRIZE_2027_VOLUMES.keys()),
+        "reserved_grand_prize_2027_volumes_checked": [
+            f"{r.scroll}:{r.volume_id} (reserved z>={r.z_reserved_start}/{r.shape_zyx[0]})"
+            for r in GRAND_PRIZE_2027_VOLUMES
+        ],
         "reserved_regions_touched_in_training": 0,
         "pherc0841_touched_in_training": False,
         "gate1_zero_leakage_verdict": "PASS",
@@ -420,12 +423,12 @@ def render_fig2_pherc0483b_3d_mip(
     del m_b0
     torch.cuda.empty_cache()
 
-    # Plinius-3D-v5 directly via standalone CLI library!
+    # Plinius-3D-v5 directly via standalone CLI library (using the freshly built release_dir!)
     prob_v5, crop_mm, _ = infer_plinius_volume(
         raw_u8,
         mode="v5",
         spacing_um=8.64,
-        drive_root=Path("/content/drive/MyDrive/Herculaneum/v2"),
+        release_dir=release_dir,
         ckpt_dir=ckpt_dir,
         output_stride=2,
     )
