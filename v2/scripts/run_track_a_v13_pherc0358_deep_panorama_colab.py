@@ -111,7 +111,7 @@ def main() -> None:
     rz0, ry0, rx0 = max(0, sz - ref_D // 2), max(0, sy - ref_H // 2), max(0, sx - ref_W // 2)
     ref_ct = np.asarray(arr_ct[rz0 : rz0 + ref_D, ry0 : ry0 + ref_H, rx0 : rx0 + ref_W], dtype=np.uint8)
     ref_s = np.asarray(arr_surf[rz0 : rz0 + ref_D, ry0 : ry0 + ref_H, rx0 : rx0 + ref_W], dtype=np.uint8)
-    r_zyx, r_nrm, _, _ = trace_subvoxel_sheet_m7(ref_s, ref_ct, (sz - rz0, sy - ry0, sx - rx0), u_len=192, v_len=384)
+    r_zyx, r_nrm, _, _ = trace_subvoxel_sheet_m7(ref_s, ref_ct, seed_zyx_local=(sz - rz0, sy - ry0, sx - rx0), u_len=192, v_len=384)
     mid_nrm = r_nrm[96, 192]  # (ny, nx)
     # Lateral endpoints along the exact wrap!
     lat_L = (int(round(r_zyx[96, 24, 0] + rz0)), int(round(r_zyx[96, 24, 1] + ry0)), int(round(r_zyx[96, 24, 2] + rx0)))
@@ -176,7 +176,7 @@ def main() -> None:
             ly = max(0, ly - 20) + int(dy_s)
             lx = max(0, lx - 20) + int(dx_s)
 
-        surf_zyx, surf_nrm, ct_sheet, qa = trace_subvoxel_sheet_m7(surf_slab, ct_slab, (lz, ly, lx), u_len=u_len, v_len=v_len)
+        surf_zyx, surf_nrm, ct_sheet, qa = trace_subvoxel_sheet_m7(surf_slab, ct_slab, seed_zyx_local=(lz, ly, lx), u_len=u_len, v_len=v_len)
         flat_m = compute_flat_jacobian_mask_m7(surf_zyx)
         sv17 = extract_surface_volume_17(ct_slab, surf_zyx, surf_nrm)
 
