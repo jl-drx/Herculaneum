@@ -39,15 +39,54 @@ from herculaneum_v2.colab_runtime import fetch_s3_bytes_safe
 from herculaneum_v2.surface_m7 import compute_flat_jacobian_mask_m7, export_tifxyz_mesh, trace_subvoxel_sheet_m7
 from herculaneum_v2.train_dinostos import open_s3_zarr_array
 
-from run_track_a_v13_phercparis4_2p4um_inner_tube_colab import (  # type: ignore
-    _max_project_along_sheet,
-    _sample_v3_2p4um_along_l1_sheet,
-)
 from run_track_a_v13d_phercparis4_polar_w001_w005_colab import (  # type: ignore
     BANDS,
     _load_seg_xyz_l1,
     _peel_5_wraps_polar,
 )
+
+
+def _max_project_along_sheet(
+    vol_slab: np.ndarray,
+    surf_zyx: np.ndarray,
+    surf_nrm: np.ndarray,
+    offsets: tuple[float, ...] = (-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0),
+) -> np.ndarray:
+    D, H, W = vol_slab.shape
+    out = np.zeros(surf_zyx.shape[:2], dtype=np.float32)
+    zz = np.clip(np.rint(surf_zyx[:, :, 0]).astype(np.int32), 0, D - 1)
+    for dn in offsets:
+        yy = np.clip(np.rint(surf_zyx[:, :, 1] + dn * surf_nrm[:, :, 0]).astype(np.int32), 0, H - 1)
+        xx = np.clip(np.rint(surf_zyx[:, :, 2] + dn * surf_nrm[:, :, 1]).astype(np.int32), 0, W - 1)
+        np.maximum(out, vol_slab[zz, yy, xx].astype(np.float32) / 255.0, out=out)
+    return out
+
+
+def _sample_v3_2p4um_along_l1_sheet(
+    arr_v3_l0: Any,
+    surf_world_l1: np.ndarray,
+    surf_nrm_l1: np.ndarray,
+) -> np.ndarray:
+    """Sample official 2.4 um ink3d-v3-78k-fullsup directly onto a 4.8 um traced sheet (in 2x world coords)."""
+    Z0, Y0, X0 = (int(v) for v in arr_v3_l0.shape)
+    zmin = max(0, int(np.floor(surf_world_l1[:, :, 0].min() * 2.0)) - 6)
+    zmax = min(Z0, int(np.ceil(surf_world_l1[:, :, 0].max() * 2.0)) + 7)
+    ymin = max(0, int(np.floor(surf_world_l1[:, :, 1].min() * 2.0)) - 12)
+    ymax = min(Y0, int(np.ceil(surf_world_l1[:, :, 1].max() * 2.0)) + 13)
+    xmin = max(0, int(np.floor(surf_world_l1[:, :, 2].min() * 2.0)) - 12)
+    xmax = min(X0, int(np.ceil(surf_world_l1[:, :, 2].max() * 2.0)) + 13)
+    est_bytes = (zmax - zmin) * (ymax - ymin) * (xmax - xmin)
+    st = 2 if est_bytes > 900_000_000 else 1
+    sub = np.asarray(arr_v3_l0[zmin:zmax:st, ymin:ymax:st, xmin:xmax:st], dtype=np.uint8)
+    Ds, Hs, Ws = sub.shape
+    out = np.zeros(surf_world_l1.shape[:2], dtype=np.float32)
+    zz = np.clip(np.rint((surf_world_l1[:, :, 0] * 2.0 - zmin) / st).astype(np.int32), 0, Ds - 1)
+    for dn in (-4.0, -2.0, 0.0, 2.0, 4.0):
+        yy = np.clip(np.rint((surf_world_l1[:, :, 1] * 2.0 + dn * surf_nrm_l1[:, :, 0] - ymin) / st).astype(np.int32), 0, Hs - 1)
+        xx = np.clip(np.rint((surf_world_l1[:, :, 2] * 2.0 + dn * surf_nrm_l1[:, :, 1] - xmin) / st).astype(np.int32), 0, Ws - 1)
+        np.maximum(out, sub[zz, yy, xx].astype(np.float32) / 255.0, out=out)
+    del sub
+    return out
 
 
 def _expand_lower_target(
