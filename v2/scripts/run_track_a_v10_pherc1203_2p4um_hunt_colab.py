@@ -264,8 +264,8 @@ def main() -> None:
     mh.load_state_dict(torch.load(rel_v6 / "plinius_hires_fs2_v6.pt", map_location="cpu", weights_only=False)["plinius_v2_state"], strict=True); mh.eval()
 
     sp_t = torch.tensor([sp_l2], dtype=torch.float32, device=device)
-    slab_D, slab_H, slab_W = 960, 1152, 1152
-    u_len, v_len = 896, 1088  # 8.61 x 10.46 mm = 0.90 cm^2 per sheet!
+    slab_D, slab_H, slab_W = 832, 960, 960
+    u_len, v_len = 768, 896  # 7.38 x 8.61 mm = 0.64 cm^2 per sheet (fits standard 12.7 GB T4 RAM cleanly!)
     sheet_results: list[dict[str, Any]] = []
 
     for rank_i, prec in enumerate(top4, 1):

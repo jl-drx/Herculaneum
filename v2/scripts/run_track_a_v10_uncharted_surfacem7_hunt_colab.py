@@ -97,8 +97,8 @@ def main() -> None:
     m_r4, ps_r4, nm_r4 = load_vesuvius_2d_reader("domenicor046/reader-v4", "reader-v4.pth", ckpt_dir, device)
     m_a3, ps_a3, nm_a3 = load_vesuvius_2d_reader("ruiconte/argus-v3", "argus-v3.pth", ckpt_dir, device)
 
-    slab_D, slab_H, slab_W = 960, 1152, 1152
-    u_len, v_len = 896, 1088  # 7.74 x 9.40 mm = 0.73 cm^2 per sheet
+    slab_D, slab_H, slab_W = 832, 960, 960
+    u_len, v_len = 768, 896  # 6.64 x 7.74 mm = 0.51 cm^2 per sheet (fits standard 12.7 GB T4 RAM cleanly!)
     stage1_recs: list[dict[str, Any]] = []
     cached: dict[str, Path] = {}
 

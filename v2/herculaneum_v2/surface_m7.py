@@ -205,8 +205,9 @@ def trace_subvoxel_sheet_m7(
     D, H, W = surf_slab.shape
     ds = 2 if min(D, H, W) >= 128 else 1
     c2_field, s2_field, ds = _build_3d_structure_tensor_normals(surf_slab, ds=ds)
-    # Light 0.7-vox smooth on surface-m7 preserves crisp sub-voxel ridge peaks without quantization staircasing
-    surf_f = gaussian_filter(surf_slab.astype(np.float32), sigma=(0.6, 0.7, 0.7))
+    # Keep smoothed surface-m7 in uint8 (4x less RAM than float32!) while map_coordinates interpolates float32!
+    surf_f = np.empty_like(surf_slab, dtype=np.uint8)
+    gaussian_filter(surf_slab, sigma=(0.6, 0.7, 0.7), output=surf_f)
 
     def _sample_oriented_normals(
         z: float,
@@ -261,7 +262,7 @@ def trace_subvoxel_sheet_m7(
             yy = np.clip(ys + float(o) * nys, 8.0, H - 9.0)
             xx = np.clip(xs + float(o) * nxs, 8.0, W - 9.0)
             coords = np.stack([np.full_like(yy, iz), yy, xx], axis=0)
-            vals[k] = map_coordinates(surf_f, coords, order=1, mode="nearest")
+            vals[k] = map_coordinates(surf_f, coords, order=1, mode="nearest", output=np.float32)
         k_best = np.argmax(vals, axis=0)
         v_best = vals[k_best, np.arange(ys.shape[0])]
         # Sub-voxel parabolic interpolation around interior peak
