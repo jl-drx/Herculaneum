@@ -97,8 +97,9 @@ def _expand_exact_samples_to_side(
     zarr_cache: dict[str, Any] = {}
     for s in ref_samples:
         if s.scroll not in zarr_cache:
-            url = STOS_SCROLL_VOLUMES_2P4UM[s.scroll][0]
-            zarr_cache[s.scroll] = open_s3_zarr_array(url, resolution=2)
+            url, native_sp = STOS_SCROLL_VOLUMES_2P4UM[s.scroll]
+            res_lvl = 0 if float(native_sp) >= 7.0 else 2
+            zarr_cache[s.scroll] = open_s3_zarr_array(url, resolution=res_lvl)
 
     def _one(idx_s: tuple[int, CropSample]) -> CropSample:
         i, s = idx_s
