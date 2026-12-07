@@ -178,6 +178,35 @@ class TestColabRuntimeAndCatalog(unittest.TestCase):
         self.assertEqual(fl_count, 17)
         self.assertEqual(gp_count, 13)
 
+    def test_plinius_submit_pr2857_and_certificate(self) -> None:
+        from herculaneum_v2.plinius_submit import (
+            PliniusV3Manifest,
+            PliniusV3MemberSpec,
+            generate_prize_audit_certificate,
+        )
+
+        m = PliniusV3Manifest(
+            crop_side_voxels=128,
+            max_voxel_spacing_um=9.6,
+            members=[PliniusV3MemberSpec("s1", "plinius_dino_9p6", "/tmp/s1.pt", 0.6)],
+        )
+        self.assertAlmostEqual(m.assert_pr2857_compliant(), 1.2288, places=4)
+        with self.assertRaises(ValueError):
+            PliniusV3Manifest(crop_side_voxels=320, max_voxel_spacing_um=9.6).assert_pr2857_compliant()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cert_path = Path(tmp) / "CERT.json"
+            cert = generate_prize_audit_certificate(
+                m,
+                training_scrolls=["PHerc1667", "PHerc0139", "PHercParis4", "PHerc0500P2"],
+                eval_metrics={"equal_parent_ap": 0.85},
+                out_path=cert_path,
+            )
+            self.assertEqual(cert["pr2857_crop_compliance"]["status"], "PASS")
+            self.assertEqual(cert["pr2836_foundation_models"]["status"], "PASS")
+            self.assertEqual(cert["gate1_zero_leakage"]["status"], "PASS")
+            self.assertTrue(cert_path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
