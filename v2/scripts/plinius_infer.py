@@ -319,16 +319,22 @@ def infer_plinius_volume(
     villa_root: str = "/content/villa",
     output_stride: int = 2,
     core_step: int = 64,
+    engine: PliniusV5Engine | None = None,
+    z_context_above: int = 0,
+    z_context_below: int = 0,
 ) -> tuple[np.ndarray, float, int]:
     """Run strict PR #2857 single-crop Gaussian-blended 3D volumetric inference on a CT slab."""
     req_side = 224 if mode == "v5" else 128
     max_side, crop_mm = resolve_pr2857_crop_side(req_side, spacing_um)
-    print(f"[Plinius-3D-{mode}] PR #2857 PASS: single-crop {max_side}^3 @ {spacing_um:.3f} um = {crop_mm:.3f} mm <= {MAX_PHYSICAL_CROP_MM_PR2857:.2f} mm")
+    if engine is None:
+        print(f"[Plinius-3D-{mode}] PR #2857 PASS: single-crop {max_side}^3 @ {spacing_um:.3f} um = {crop_mm:.3f} mm <= {MAX_PHYSICAL_CROP_MM_PR2857:.2f} mm")
+        member_paths = _resolve_member_paths(release_dir=release_dir, hf_repo=hf_repo, drive_root=drive_root, ckpt_dir=ckpt_dir)
+        engine = PliniusV5Engine(mode=mode, member_paths=member_paths, ckpt_dir=ckpt_dir, villa_root=villa_root)
 
-    member_paths = _resolve_member_paths(release_dir=release_dir, hf_repo=hf_repo, drive_root=drive_root, ckpt_dir=ckpt_dir)
-    engine = PliniusV5Engine(mode=mode, member_paths=member_paths, ckpt_dir=ckpt_dir, villa_root=villa_root)
-
-    D, H, W = raw_u8.shape
+    # raw_u8 may include real Z context slices above/below the target slab for seamless multi-slab streaming
+    D_tot, H, W = raw_u8.shape
+    D = D_tot - z_context_above - z_context_below
+    assert D > 0, f"Invalid z context ({z_context_above}, {z_context_below}) for D_tot={D_tot}"
     oD, oH, oW = D // output_stride, H // output_stride, W // output_stride
     accum = np.zeros((oD, oH, oW), dtype=np.float64)
     weights = np.zeros((oD, oH, oW), dtype=np.float64)
@@ -338,8 +344,12 @@ def infer_plinius_volume(
     g_core = core_side // output_stride
     g3 = _gaussian_window_3d(g_core)
 
-    # Reflect-pad boundary by `pad` so every core tile has a centered `max_side^3` single crop
-    padded = np.pad(raw_u8, [(pad, pad), (pad, pad), (pad, pad)], mode="constant") if pad > 0 else raw_u8
+    pad_z_top = max(0, pad - z_context_above)
+    pad_z_bot = max(0, pad - z_context_below)
+    z_trim_top = max(0, z_context_above - pad)
+    z_trim_bot = max(0, z_context_below - pad)
+    raw_z = raw_u8[z_trim_top : D_tot - z_trim_bot if z_trim_bot > 0 else D_tot]
+    padded = np.pad(raw_z, [(pad_z_top, pad_z_bot), (pad, pad), (pad, pad)], mode="constant") if (pad > 0 or pad_z_top > 0 or pad_z_bot > 0) else raw_z
 
     for cz in _tile_starts(D, core_side, core_step):
         for cy in _tile_starts(H, core_side, core_step):
@@ -405,11 +415,17 @@ def main() -> None:
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
 
-    # Stream in 256-slice Z slabs so whole-volume and large z-ROI runs stay memory-safe!
+    # Stream in 256-slice Z slabs with a SINGLE persistent model load + real Z-boundary context!
     rel_dir = Path(args.release_dir) if args.release_dir else None
     drv_root = Path(args.drive_root) if args.drive_root else None
     os_st = args.output_stride
     oD, oH, oW = (z1 - z0) // os_st, (y1 - y0) // os_st, (x1 - x0) // os_st
+
+    req_side = 224 if args.mode == "v5" else 128
+    max_side, crop_mm = resolve_pr2857_crop_side(req_side, args.spacing_um)
+    print(f"[Plinius-3D-{args.mode}] PR #2857 PASS: single-crop {max_side}^3 @ {args.spacing_um:.3f} um = {crop_mm:.3f} mm <= {MAX_PHYSICAL_CROP_MM_PR2857:.2f} mm")
+    member_paths = _resolve_member_paths(release_dir=rel_dir, hf_repo=args.hf_repo, drive_root=drv_root, ckpt_dir=Path(args.ckpt_dir))
+    engine = PliniusV5Engine(mode=args.mode, member_paths=member_paths, ckpt_dir=Path(args.ckpt_dir))
 
     if args.out_zarr:
         import zarr  # type: ignore
@@ -421,21 +437,22 @@ def main() -> None:
         z_out = None
 
     prob_full = np.zeros((oD, oH, oW), dtype=np.float32) if (oD * oH * oW <= 256 * 1024 * 1024) else None
-    crop_mm, max_side = 0.0, 224
     slab_z = 256
+    pad_ctx = (max_side - 128) // 2
     n_pos_05, n_tot = 0, 0
     for sz in range(z0, z1, slab_z):
         ez = min(z1, sz + slab_z)
-        raw_slab = np.asarray(arr[sz:ez, y0:y1, x0:x1], dtype=np.uint8)
+        fz0 = max(0, sz - pad_ctx)
+        fz1 = min(Z, ez + pad_ctx)
+        raw_slab = np.asarray(arr[fz0:fz1, y0:y1, x0:x1], dtype=np.uint8)
         prob_s, crop_mm, max_side = infer_plinius_volume(
             raw_slab,
             mode=args.mode,
             spacing_um=args.spacing_um,
-            release_dir=rel_dir,
-            hf_repo=args.hf_repo,
-            drive_root=drv_root,
-            ckpt_dir=Path(args.ckpt_dir),
             output_stride=os_st,
+            engine=engine,
+            z_context_above=sz - fz0,
+            z_context_below=fz1 - ez,
         )
         oz0 = (sz - z0) // os_st
         oz1 = oz0 + prob_s.shape[0]
