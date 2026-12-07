@@ -81,8 +81,9 @@ def _extract_native_sv17_patches_from_segment(
     gt_hr = tifffile.imread(io.BytesIO(_fetch_bytes_retry(seg_info["gt_ink"])))
     if gt_hr.ndim == 3:
         gt_hr = gt_hr[..., 0]
-    gt_hr = gt_hr.astype(np.float32)
-    if float(gt_hr.max()) < 90.0:
+    if gt_hr.dtype != np.uint8:
+        gt_hr = np.clip(gt_hr, 0, 255).astype(np.uint8)
+    if int(gt_hr.max()) < 90:
         return []
 
     # Full native pixel dimensions of the segment
@@ -171,7 +172,7 @@ def _extract_native_sv17_patches_from_segment(
         y1 = min(Y_vol, int(np.ceil(yp.max())) + 13)
         x0 = max(0, int(np.floor(xp.min())) - 12)
         x1 = min(X_vol, int(np.ceil(xp.max())) + 13)
-        if (z1 - z0) * (y1 - y0) * (x1 - x0) > 250_000_000 or z1 <= z0 + 16 or y1 <= y0 + 16 or x1 <= x0 + 16:
+        if (z1 - z0) * (y1 - y0) * (x1 - x0) > 120_000_000 or z1 <= z0 + 16 or y1 <= y0 + 16 or x1 <= x0 + 16:
             continue
 
         ct_box = np.asarray(arr_ct[z0:z1, y0:y1, x0:x1], dtype=np.uint8)
@@ -192,19 +193,21 @@ def _extract_native_sv17_patches_from_segment(
         if gy1 <= gy0 + 4 or gx1 <= gx0 + 4:
             continue
         gt_patch = cv2.resize(gt_hr[gy0:gy1, gx0:gx1], (patch_hw, patch_hw), interpolation=cv2.INTER_AREA)
-        mask_ink = (gt_patch >= 120.0).astype(np.float32)
-        mask_valid = ((gt_patch >= 120.0) | (gt_patch <= 35.0)) & vp  # ignore uncertain boundary halo!
+        mask_ink = (gt_patch >= 120).astype(np.uint8)
+        mask_valid = (((gt_patch >= 120) | (gt_patch <= 35)) & vp).astype(np.uint8)
 
         out.append(
             {
                 "sv21": sv21,
                 "mask_ink": mask_ink,
-                "mask_valid": mask_valid.astype(np.float32),
-                "ink_frac": float(mask_ink[mask_valid].mean()) if int(mask_valid.sum()) > 100 else 0.0,
+                "mask_valid": mask_valid,
+                "ink_frac": float(mask_ink[mask_valid > 0].mean()) if int((mask_valid > 0).sum()) > 100 else 0.0,
                 "sid": seg_info["sid"],
             }
         )
         del ct_box
+    del gt_hr, xg, yg, zg
+    gc.collect()
     return out
 
 
@@ -296,8 +299,8 @@ def main() -> None:
     rng = random.Random(20261207)
 
     # 1. Extract native 113/116 keV SV17 corpus (strict scroll-level train/val split!)
-    train_plan = [("PHerc0139", 10, 8), ("PHerc0500P2", 10, 8)]  # up to 160 train patches
-    val_plan = [("PHerc0814", 4, 4), ("PHerc0009B", 4, 4), ("PHerc0841", 3, 5)]  # ~40 unseen native val patches
+    train_plan = [("PHerc0139", 8, 8), ("PHerc0500P2", 8, 8)]  # ~100-120 train patches
+    val_plan = [("PHerc0814", 3, 4), ("PHerc0009B", 3, 4), ("PHerc0841", 3, 4)]  # ~30 unseen native val patches
 
     train_items: list[dict[str, Any]] = []
     val_items: list[dict[str, Any]] = []
@@ -384,8 +387,8 @@ def main() -> None:
                 # Random +/-2 slice z-jitter (sub-voxel surface-m7 tolerance!)
                 off = rng.randint(0, 4)
                 sv = it["sv21"][off : off + 17].copy()
-                ym = it["mask_ink"].copy()
-                wm = it["mask_valid"].copy()
+                ym = it["mask_ink"].astype(np.float32)
+                wm = it["mask_valid"].astype(np.float32)
                 # 20% probability: flip Z (verso face!) and train target=0 so model enforces sharp recto polarity!
                 if rng.random() < 0.20 and it["ink_frac"] >= 0.02:
                     sv = sv[::-1].copy()
