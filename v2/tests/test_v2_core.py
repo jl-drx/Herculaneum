@@ -234,6 +234,39 @@ class TestColabRuntimeAndCatalog(unittest.TestCase):
         with self.assertRaises(ValueError):
             center_subcrop_3d(_DummyCube(), 256)
 
+    def test_v6_robust_norm_and_detached_ribbon_miner(self) -> None:
+        try:
+            import numpy as np  # type: ignore
+        except ImportError:
+            self.skipTest("numpy not installed")
+        from herculaneum_v2.dinovol_loader import robust_normalize_ct_3d
+        from herculaneum_v2.plinius import augment_3d_crop_synchrotron_v6, sample_detached_ribbon_negatives
+
+        # 1. Official Normalize("robust") produces finite centered output and handles constant/empty crops
+        rng = np.random.default_rng(7)
+        vol = rng.integers(80, 180, size=(24, 24, 24), dtype=np.uint8)
+        vol[:4, :, :] = 0
+        rn = robust_normalize_ct_3d(vol)
+        self.assertTrue(np.all(np.isfinite(rn)))
+        self.assertLess(abs(float(np.median(rn[vol > 0]))), 0.1)
+        rn_const = robust_normalize_ct_3d(np.full((16, 16, 16), 100, dtype=np.uint8))
+        self.assertTrue(np.all(np.isfinite(rn_const)))
+
+        # 2. Detached ribbon miner finds floating bright ribbon inside air cavity while excluding ink radius
+        cav = np.full((24, 24, 24), 0.05, dtype=np.float32)
+        cav[12, 12, 12] = 0.65  # isolated floating papyrus ribbon voxel surrounded by 100% air
+        val_m = np.ones((24, 24, 24), dtype=bool)
+        pts_far = sample_detached_ribbon_negatives(cav, val_m, np.array([[1.0, 1.0, 1.0]], dtype=np.float32), max_samples=8, min_dist_to_ink=8.0)
+        self.assertEqual(pts_far.shape[0], 1)
+        pts_near = sample_detached_ribbon_negatives(cav, val_m, np.array([[12.0, 12.0, 12.0]], dtype=np.float32), max_samples=8, min_dist_to_ink=8.0)
+        self.assertEqual(pts_near.shape[0], 0)
+
+        # 3. Synchrotron physics augmentation preserves masked zeros and point bounds
+        ct_aug, vm, pts_c = augment_3d_crop_synchrotron_v6(vol, np.array([[10.0, 12.0, 14.0]], dtype=np.float32), is_native_113kev=False)
+        self.assertEqual(ct_aug.shape, vol.shape)
+        self.assertEqual(float(ct_aug[~vm].max()), 0.0)
+        self.assertTrue(np.all((pts_c >= 0.0) & (pts_c <= 23.0)))
+
 
 if __name__ == "__main__":
     unittest.main()

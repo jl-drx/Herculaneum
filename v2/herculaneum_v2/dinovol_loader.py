@@ -28,7 +28,14 @@ class LoadedDinovol:
 
 def _ensure_dinovol_path(villa_root: str | Path = "/content/villa") -> None:
     dinovol_dir = str(Path(villa_root) / "dinovol")
-    if dinovol_dir not in sys.path:
+    existing = sys.modules.get("dinovol_2")
+    if existing is not None and not str(getattr(existing, "__file__", "")).startswith(dinovol_dir):
+        for k in list(sys.modules.keys()):
+            if k == "dinovol_2" or k.startswith("dinovol_2."):
+                del sys.modules[k]
+    if sys.path[0] != dinovol_dir:
+        if dinovol_dir in sys.path:
+            sys.path.remove(dinovol_dir)
         sys.path.insert(0, dinovol_dir)
 
 
@@ -39,6 +46,159 @@ def _as_3tuple(v: Any) -> tuple[int, int, int]:
     if len(t) != 3:
         raise ValueError(f"Expected 3-tuple, got {v!r}")
     return t
+
+
+def robust_normalize_ct_3d(ct_arr: Any) -> Any:
+    """Exact pure-NumPy replica of ScrollPrize vc_reader/dinovol ``Normalize('robust')``.
+
+    Computes nonzero [p01, p99] percentiles, clips the volume to [p01, p99], subtracts the
+    clipped nonzero median, and divides by ``1.4826 * MAD`` (falling back to std / half-span).
+    Guaranteed finite output with zero NaNs even on empty or constant crops.
+    """
+    import numpy as np  # type: ignore
+
+    x = np.asarray(ct_arr, dtype=np.float32)
+    nz = x[x > 0]
+    if nz.size < 16:
+        sd = float(x.std())
+        return ((x - float(x.mean())) / (sd if sd >= 1e-6 else 1.0)).astype(np.float32)
+
+    lo, hi = np.percentile(nz, [1.0, 99.0]).astype(np.float32)
+    nz_c = np.clip(nz, lo, hi)
+    med = float(np.median(nz_c))
+    mad = float(np.median(np.abs(nz_c - med)))
+    scale = 1.4826 * mad
+    if not (np.isfinite(scale) and scale >= 1e-6):
+        std = float(nz_c.std())
+        span = float(hi) - float(lo)
+        scale = std if std >= 1e-6 else (span / 2.0 if span / 2.0 >= 1e-6 else 1.0)
+    xc = np.clip(x, lo, hi)
+    return ((xc - med) / scale).astype(np.float32)
+
+
+def load_dinovol_g256_backbone(
+    checkpoint_path: str | Path,
+    *,
+    device: str | Any = "cuda",
+    dinovol_refactor_root: str | Path = "/content/villa_dinovol_refactor",
+    spatial_shape: tuple[int, int, int] = (160, 160, 160),
+    freeze: bool = True,
+    load_dense_head: bool = True,
+    attention_backend: str = "efficient",
+    grad_checkpointing: bool = False,
+) -> LoadedDinovol:
+    """Load ``scrollprize/g256_compassrope_qknorm_step_781000`` + 384-wide 3D FPN PointDenseHead.
+
+    Explicitly compliant with ScrollPrize/villa PR #2836. Requires the ``dinovol-refactor``
+    branch of ``ScrollPrize/villa`` (which provides ``CompassRopePositionEmbedding`` and
+    QK-Norm attention). Auto-reloads ``dinovol_2`` modules cleanly if an older branch was
+    previously imported in the same Python process.
+    """
+    import torch  # type: ignore
+
+    dinovol_dir = str(Path(dinovol_refactor_root) / "dinovol")
+    if not Path(dinovol_dir).exists():
+        raise FileNotFoundError(
+            f"dinovol-refactor directory not found at {dinovol_dir}. "
+            "Clone with: git clone --depth 1 -b dinovol-refactor --filter=blob:none --sparse "
+            "https://github.com/ScrollPrize/villa.git /content/villa_dinovol_refactor && "
+            "git -C /content/villa_dinovol_refactor sparse-checkout set dinovol"
+        )
+    # Ensure we import from dinovol-refactor rather than a stale dinovol_2 module in sys.modules
+    existing = sys.modules.get("dinovol_2")
+    if existing is not None and not str(getattr(existing, "__file__", "")).startswith(dinovol_dir):
+        for k in list(sys.modules.keys()):
+            if k == "dinovol_2" or k.startswith("dinovol_2."):
+                del sys.modules[k]
+    if sys.path[0] != dinovol_dir:
+        if dinovol_dir in sys.path:
+            sys.path.remove(dinovol_dir)
+        sys.path.insert(0, dinovol_dir)
+
+    from dinovol_2.model.backbone import build_backbone  # type: ignore
+    from dinovol_2.model.model import PointDenseHead  # type: ignore
+
+    ckpt_path = Path(checkpoint_path)
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    cfg = ckpt.get("config") or {}
+    bcfg = dict(cfg.get("backbone") or {})
+    if not bcfg:
+        raise ValueError(f"g256 checkpoint {ckpt_path} missing config['backbone']")
+    bcfg["grad_checkpointing"] = bool(grad_checkpointing)
+    bcfg["attention_backend"] = str(attention_backend)
+
+    t_state = ((ckpt.get("method") or {}).get("state") or {}).get("teacher")
+    if not isinstance(t_state, dict):
+        raise ValueError(f"g256 checkpoint {ckpt_path} missing method['state']['teacher']")
+
+    backbone_state = {
+        k.replace("backbone.", "", 1): v
+        for k, v in t_state.items()
+        if k.startswith("backbone.")
+    }
+    backbone = build_backbone(bcfg)
+    backbone.load_state_dict(backbone_state, strict=True)
+
+    patch_size = _as_3tuple(bcfg.get("patch_size", (8, 8, 8)))
+    backbone.global_crops_size = spatial_shape
+    backbone.local_crops_size = spatial_shape
+    ref_shape = tuple(s // p for s, p in zip(spatial_shape, patch_size))
+    backbone.global_ref_feat_shape = ref_shape
+    backbone.local_ref_feat_shape = ref_shape
+
+    embed_dim = int(getattr(backbone, "embed_dim", bcfg.get("embed_dim", 480)))
+    dense_head = None
+    ink_dim = 0
+    obj_dim = 0
+    trunk_dim = 0
+    dense_state = {
+        k.replace("dense_head.", "", 1): v
+        for k, v in t_state.items()
+        if k.startswith("dense_head.")
+    }
+    if load_dense_head and dense_state:
+        backbone.return_embed_skips = True
+        head_cfg = ((cfg.get("method") or {}).get("object_losses") or {}).get("head") or {}
+        hidden_dim = int(head_cfg.get("hidden_dim", 384))
+        out_dim = int(head_cfg.get("out_dim", 64))
+        ink_dim = int(head_cfg.get("ink_dim", 32))
+        fpn_dim = int(dense_state["fpn_in.weight"].shape[0]) if "fpn_in.weight" in dense_state else 64
+        dense_head = PointDenseHead(
+            embed_dim,
+            backbone.down_projection.skip_channels,
+            hidden_dim=hidden_dim,
+            out_dim=out_dim,
+            ink_dim=ink_dim,
+            fpn_dim=fpn_dim,
+        )
+        dense_head.load_state_dict(dense_state, strict=True)
+        obj_dim = out_dim
+        trunk_dim = hidden_dim
+
+    dev = torch.device(device)
+    backbone = backbone.to(dev)
+    if dense_head is not None:
+        dense_head = dense_head.to(dev)
+    if freeze:
+        backbone.eval()
+        for p in backbone.parameters():
+            p.requires_grad_(False)
+        if dense_head is not None:
+            dense_head.eval()
+            for p in dense_head.parameters():
+                p.requires_grad_(False)
+
+    return LoadedDinovol(
+        backbone=backbone,
+        embed_dim=embed_dim,
+        patch_size=patch_size,
+        checkpoint_path=ckpt_path,
+        step=ckpt.get("step"),
+        dense_head=dense_head,
+        ink_dim=ink_dim,
+        obj_dim=obj_dim,
+        trunk_dim=trunk_dim,
+    )
 
 
 def load_dinovol_backbone(
