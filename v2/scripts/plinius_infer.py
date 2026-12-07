@@ -430,22 +430,29 @@ def main() -> None:
 
     prob_full = np.zeros((oD, oH, oW), dtype=np.float32) if (oD * oH * oW <= 256 * 1024 * 1024) else None
     slab_z = 256
+    slab_ov = 64  # Half-core overlap so slab boundaries share identical centered Gaussian-blended tiles (zero Z seam!)
     pad_ctx = (max_side - 128) // 2
     n_pos_05, n_tot = 0, 0
     for sz in range(z0, z1, slab_z):
         ez = min(z1, sz + slab_z)
-        fz0 = max(0, sz - pad_ctx)
-        fz1 = min(Z, ez + pad_ctx)
+        rz0 = max(z0, sz - slab_ov)
+        rz1 = min(z1, ez + slab_ov)
+        fz0 = max(0, rz0 - pad_ctx)
+        fz1 = min(Z, rz1 + pad_ctx)
         raw_slab = np.asarray(arr[fz0:fz1, y0:y1, x0:x1], dtype=np.uint8)
-        prob_s, crop_mm, max_side = infer_plinius_volume(
+        prob_ext, crop_mm, max_side = infer_plinius_volume(
             raw_slab,
             mode=args.mode,
             spacing_um=args.spacing_um,
             output_stride=os_st,
             engine=engine,
-            z_context_above=sz - fz0,
-            z_context_below=fz1 - ez,
+            z_context_above=rz0 - fz0,
+            z_context_below=fz1 - rz1,
         )
+        # Keep only the exact interior [sz, ez) slices so adjacent Z slabs are seamless
+        keep_z0 = (sz - rz0) // os_st
+        keep_z1 = keep_z0 + (ez - sz) // os_st
+        prob_s = prob_ext[keep_z0:keep_z1]
         oz0 = (sz - z0) // os_st
         oz1 = oz0 + prob_s.shape[0]
         if z_out is not None:
