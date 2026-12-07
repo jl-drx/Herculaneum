@@ -19,7 +19,7 @@ still strictly compliant with PR #2857 <= 2.50 mm crop limit!) pushes Plinius-3D
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import io
 import json
 import math
@@ -134,15 +134,7 @@ def _expand_exact_samples_to_side(
             shifted_pts = ref_pts + float(pad)
             np.savez_compressed(out_path, ct_u8=ct_big, pts_zyx=shifted_pts, cls_id=ref_cls)
 
-        return CropSample(
-            scroll=s.scroll,
-            crop_path=out_path,
-            spacing_um=s.spacing_um,
-            n_points=s.n_points,
-            n_pos=s.n_pos,
-            n_neg=s.n_neg,
-            n_off_recto=s.n_off_recto,
-        )
+        return replace(s, crop_path=out_path)
 
     with ThreadPoolExecutor(max_workers=max_workers) as ex:
         out_samples = list(ex.map(_one, enumerate(ref_samples)))
