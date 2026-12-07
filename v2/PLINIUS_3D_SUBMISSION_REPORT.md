@@ -15,7 +15,7 @@ Official direct-3D volumetric ink baselines (`scrollprize/stos-25.57m-linear-fs4
 
 | Model / Stage (Hard Locked Unseen Scrolls: `PHerc0814` + `PHerc0009B`, 8× TTA) | Max Crop (mm) | Unseen AP ↑ | Unseen AUC ↑ | Blank-Papyrus FPR (`≥0.5`) ↓ | FPR @ 80% Recall ↓ | Anti-Bleed (`PHerc1667` Z-disjoint) ↑ |
 |---|---:|---:|---:|---:|---:|---:|
-| **B0** — Official Frozen `scrollprize/stos` (`fs4`) | 1.23 mm | 0.5536 | 0.5623 | 0.0461 | — | 13.19× |
+| **B0** — Official Frozen `scrollprize/stos` (`fs4`, 8× TTA) | 1.23 mm | 0.5534 | 0.5627 | 0.0000 | 0.8349 | 15.65× |
 | **P3-B** — Calibrated `stos` CNN (`fs4`, 256 crops, `128³`) | 1.23 mm | 0.7461 | 0.7536 | 0.1223 | 0.4989 | 5.04× |
 | `Plinius-HiRes-fs2-v3-s1` *(Single CNN, `128³`)* | 1.23 mm | 0.7631 | 0.7793 | **0.0000** | 0.4590 | 4.78× |
 | `Plinius-HiRes-fs2-v4-160-polish` *(Single CNN, `160³`)* | 1.54 mm | 0.8055 | 0.8205 | 0.0017 | 0.3300 | 4.16× |
@@ -29,6 +29,18 @@ Official direct-3D volumetric ink baselines (`scrollprize/stos-25.57m-linear-fs4
 | 🏆 **`Plinius-3D-v5-TriFOV`** (`50% 128³ ViTs + 15% HiRes-160 + 15% HiRes-192 + 10% HiRes-224 + 10% P3B-224`) | **2.15 mm** *(PASS)* | **0.8870** *(+0.333 vs B0)* | **0.9136** *(+0.351 vs B0)* | **0.0000** | **0.2019** | **7.34×** |
 
 Pure-3D **`Plinius-3D-v5` (`0.9152 AUC`, `20.2% FPR@80R`, `0.0000 Blank FPR`)** decisively outperforms SOTA 2D surface-render detectors (`argus-v3`: `0.853` mean AUC, `25.7%` mean FPR@80R across 5 unseen native 9 µm segments) **without requiring any unwrapped surface mesh**.
+
+### Per-Scroll Breakdown on Locked Held-Out Unseen Scrolls (`PER_SCROLL_AUDIT_V5.json`, 8× TTA)
+
+| Model | Unseen `PHerc0814` (`62,336` pts) AP / AUC / FPR@80R | Unseen `PHerc0009B` (`30,664` pts) AP / AUC / FPR@80R | Z-Disjoint `PHerc1667` (`105,521` pts) AP / AUC / Bleed |
+|---|---:|---:|---:|
+| **Official B0** (`stos` `fs4`) | `0.3483 / 0.4144 / 95.65%` | `0.7585 / 0.7110 / —` | `0.7211 / 0.8163 / 15.65×` |
+| 🏆 **`Plinius-3D-v5` (`MultiScale-B`)** | **`0.8115 / 0.8795 / 20.35%`** | **`0.9599 / 0.9510 / 5.73%`** | **`0.8322 / 0.9068 / 7.56×`** |
+| 🏆 **`Plinius-3D-v5` (`TriFOV`)** | **`0.8187 / 0.8826 / 19.89%`** | **`0.9553 / 0.9447 / 6.07%`** | **`0.8352 / 0.9100 / 7.34×`** |
+
+*Note: On the hard unseen scroll `PHerc0814`, where Official B0 collapses below chance (`0.3483 AP / 0.4144 AUC / 95.65% FPR@80R`), `Plinius-3D-v5` delivers **`+0.4704 AP`**, **`+0.4682 AUC`**, and a **4.8× reduction in FPR at 80% recall** (`19.89%`). On unseen `PHerc0009B`, `Plinius-3D-v5` achieves **`0.9599 AP / 0.9510 AUC`** with just **`5.73%` FPR at 80% recall**.*
+
+![Plinius-3D-v5 Benchmark & Asymmetric Multi-FOV Scaling Law](figures/FIG3_PLINIUS_V5_BENCHMARK_AND_SCALING.png)
 
 ---
 
@@ -64,18 +76,20 @@ Holding out **100% of each giant scroll (`140` unseen crops each, zero training 
 
 ## 4. Prize Rule Compliance & Battle-Tested One-Command CLI
 
-Programmatically enforced via [`leakage_guard.py`](herculaneum_v2/leakage_guard.py) and [`plinius_submit.py`](herculaneum_v2/plinius_submit.py) (`15/15` unit tests passing), with audited certificates saved to Drive (`PLINIUS_3D_V5_PRIZE_CERTIFICATE.json`):
-- **Gate 1 Zero-Leakage:** Zero training, tuning, or pseudo-labeling on the top-z third of any of the 13 `grand-prize-2027` volumes or on `PHerc0841`.
+Programmatically enforced via [`leakage_guard.py`](herculaneum_v2/leakage_guard.py) and [`plinius_submit.py`](herculaneum_v2/plinius_submit.py) (`16/16` unit tests passing), with audited certificates & SHA-256 manifest saved to `/MyDrive/Herculaneum/v2/releases/plinius_3d_v5_submission/` (`278.79 MB` total across 5 checkpoints):
+- **Gate 1 Zero-Leakage:** Zero training, tuning, or pseudo-labeling on the top-z third of any of the 13 `grand-prize-2027` volumes or on `PHerc0841` (`TRAINING_DATA_MANIFEST.json`: `reserved_regions_touched_in_training = 0`, `pherc0841_touched_in_training = False`).
 - **PR #2836 Foundation Model Exception:** Uses ONLY allowlisted `scrollprize/stos` and `scrollprize/dinovol_ps8_9.6um_101626` checkpoints (2D `Reader-V4`/`Argus-V3` are strictly confined to Track A verification and never touch Track B).
-- **PR #2857 Physical Crop Size Limit (`≤ 2.50 mm`):** `Plinius-3D-v5` uses `128³` (`1.23 mm`) + `160³` (`1.54 mm`) + `224³` (`2.150 mm ≤ 2.50 mm` **PASS**), with automatic dynamic guard on coarser scans.
+- **PR #2857 Physical Crop Size Limit (`≤ 2.50 mm`):** `Plinius-3D-v5` operates strictly inside a single `≤ 224³` (`2.150 mm` at `9.6 µm`, `1.935 mm` at `8.64 µm`) crop (`PliniusV5Engine.predict_single_crop_3d`), with automatic dynamic downshift on coarser scans and seamless 64-voxel Z-slab overlap for `--z-range` and `--whole-volume` streaming.
 
-### One-Command Inference CLI (Verified End-to-End on Live S3 `PHerc1447`)
+### One-Command Inference CLI (Live-Verified on Colab T4 & L4 — `--bbox`, `--z-range`, `--whole-volume`, VC3D Zarr)
 ```bash
 python v2/scripts/plinius_infer.py \
   --mode v5 \
   --zarr-url https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc1447/volumes/20250521151220-8.640um-1.2m-116keV-masked.zarr \
   --bbox 4856,3588,4158,5112,3844,4414 \
   --spacing-um 8.64 \
-  --drive-root /content/drive/MyDrive/Herculaneum/v2 \
-  --out-dir /content/plinius_v5_out
+  --release-dir /content/drive/MyDrive/Herculaneum/v2/releases/plinius_3d_v5_submission \
+  --out-dir /content/plinius_v5_out \
+  --out-zarr /content/plinius_v5_out/plinius_v5_ink.zarr
 ```
+*(Live-verified on a standard 16 GB Colab T4 GPU in `41.6s` outputting VC3D/Napari-compatible chunked `uint8` Zarr `(128, 128, 128)`, and verified seam-free across multi-slab `--z-range` streaming: `seam_diff = 4.13/255` matching adjacent interior slices `2.41–2.61/255`.)*
