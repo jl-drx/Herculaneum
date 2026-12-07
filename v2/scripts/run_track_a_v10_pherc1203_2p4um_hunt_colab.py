@@ -150,12 +150,20 @@ def main() -> None:
     print(f"Opened PHerc1203 2.403um->L2 ({sp_l2} um) CT={arr_ct_l2.shape}, surface-m7={arr_surf_l2.shape}, L0={arr_ct_l0.shape}")
 
     # STAGE 1: Auto-discover 8 cleanest flat parallel-wrap seeds at mid-Z + 2 Z-offsets on #1 wrap = 10 probes!
+    # Read 4x coarser multiscale level (16x faster & 16x less RAM: ~1.5s from S3!)
     z_mid = Z // 2
-    print(f"Sampling mid-Z slice z_l2={z_mid} to auto-discover cleanest wraps via surface-m7 coherence...")
-    surf_mid = np.asarray(arr_surf_l2[z_mid], dtype=np.uint8)
-    ct_mid = np.asarray(arr_ct_l2[z_mid], dtype=np.uint8)
-    seeds_yx = find_cleanest_wrap_seeds_m7(surf_mid, ct_mid, n_seeds=8, min_sep=550, border=450)
-    print(f"Discovered {len(seeds_yx)} flat wrap seeds: {seeds_yx}")
+    print(f"Sampling mid-Z slice z_l2={z_mid} at 4x coarse multiscale (16x faster) to discover cleanest wraps...")
+    arr_surf_ds = open_s3_zarr_array(surf_url, resolution=2)
+    arr_ct_ds = open_s3_zarr_array(vol_url, resolution=4)
+    z_ds = min(arr_surf_ds.shape[0] - 1, z_mid // 4)
+    surf_mid = np.asarray(arr_surf_ds[z_ds], dtype=np.uint8)
+    ct_mid = np.asarray(arr_ct_ds[min(arr_ct_ds.shape[0] - 1, z_mid // 4)], dtype=np.uint8)
+    h_min, w_min = min(surf_mid.shape[0], ct_mid.shape[0]), min(surf_mid.shape[1], ct_mid.shape[1])
+    seeds_ds = find_cleanest_wrap_seeds_m7(surf_mid[:h_min, :w_min], ct_mid[:h_min, :w_min], n_seeds=8, min_sep=135, border=110)
+    seeds_yx = [(sy * 4, sx * 4, sc) for sy, sx, sc in seeds_ds]
+    del surf_mid, ct_mid
+    gc.collect()
+    print(f"Discovered {len(seeds_yx)} flat wrap seeds (L2 coords): {seeds_yx}")
 
     probes: list[tuple[str, int, int, int]] = []
     for i, (sy, sx, sc) in enumerate(seeds_yx, 1):

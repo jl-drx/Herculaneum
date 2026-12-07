@@ -203,8 +203,8 @@ def trace_subvoxel_sheet_m7(
     from scipy.ndimage import gaussian_filter, gaussian_filter1d, map_coordinates  # type: ignore
 
     D, H, W = surf_slab.shape
-    ds = 2 if min(D, H, W) >= 128 else 1
-    c2_field, s2_field, ds = _build_3d_structure_tensor_normals(surf_slab, ds=ds)
+    ds = 4 if min(D, H, W) >= 512 else (2 if min(D, H, W) >= 128 else 1)
+    c2_field, s2_field, ds = _build_3d_structure_tensor_normals(surf_slab, ds=ds, grad_sigma=0.9, tensor_sigma=1.6 if ds == 4 else 2.5)
     # Keep smoothed surface-m7 in uint8 (4x less RAM than float32!) while map_coordinates interpolates float32!
     surf_f = np.empty_like(surf_slab, dtype=np.uint8)
     gaussian_filter(surf_slab, sigma=(0.6, 0.7, 0.7), output=surf_f)

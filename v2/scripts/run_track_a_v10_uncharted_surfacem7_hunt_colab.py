@@ -190,19 +190,25 @@ def main() -> None:
             arr_surf = open_s3_zarr_array(_pick_s3_url(assets["volume_assets"]["surface-prediction-zarr"]), resolution=0)
             Z, Y, X = (int(v) for v in arr_ct.shape)
             z_mid = Z // 2
-            # Use level-1 (2x downsampled) for 4x faster seed discovery!
+            # Use level-2 (4x downsampled -> 16x faster & 16x less RAM!) for instant seed discovery!
             try:
-                arr_s1 = open_s3_zarr_array(_pick_s3_url(assets["volume_assets"]["surface-prediction-zarr"]), resolution=1)
-                arr_c1 = open_s3_zarr_array(_pick_s3_url(assets["volume_assets"]["ome-zarr"]), resolution=1)
-                surf_mid = np.asarray(arr_s1[z_mid // 2], dtype=np.uint8)
-                ct_mid = np.asarray(arr_c1[z_mid // 2], dtype=np.uint8)
+                arr_s2 = open_s3_zarr_array(_pick_s3_url(assets["volume_assets"]["surface-prediction-zarr"]), resolution=2)
+                arr_c2 = open_s3_zarr_array(_pick_s3_url(assets["volume_assets"]["ome-zarr"]), resolution=2)
+                surf_mid = np.asarray(arr_s2[min(arr_s2.shape[0] - 1, z_mid // 4)], dtype=np.uint8)
+                ct_mid = np.asarray(arr_c2[min(arr_c2.shape[0] - 1, z_mid // 4)], dtype=np.uint8)
+                hm, wm = min(surf_mid.shape[0], ct_mid.shape[0]), min(surf_mid.shape[1], ct_mid.shape[1])
+                seeds_ds = find_cleanest_wrap_seeds_m7(surf_mid[:hm, :wm], ct_mid[:hm, :wm], n_seeds=2, min_sep=220, border=160)
+                scale_seed = 4
             except Exception:
-                surf_mid = np.asarray(arr_surf[z_mid, ::2, ::2], dtype=np.uint8)
-                ct_mid = np.asarray(arr_ct[z_mid, ::2, ::2], dtype=np.uint8)
-            seeds_ds = find_cleanest_wrap_seeds_m7(surf_mid, ct_mid, n_seeds=2, min_sep=450, border=320)
-            print(f"  [{scroll}] shape={(Z,Y,X)} z_mid={z_mid} seeds_l0={[(y*2, x*2, s) for y, x, s in seeds_ds]}")
+                surf_mid = np.asarray(arr_surf[z_mid, ::4, ::4], dtype=np.uint8)
+                ct_mid = np.asarray(arr_ct[z_mid, ::4, ::4], dtype=np.uint8)
+                seeds_ds = find_cleanest_wrap_seeds_m7(surf_mid, ct_mid, n_seeds=2, min_sep=220, border=160)
+                scale_seed = 4
+            del surf_mid, ct_mid
+            gc.collect()
+            print(f"  [{scroll}] shape={(Z,Y,X)} z_mid={z_mid} seeds_l0={[(y*scale_seed, x*scale_seed, s) for y, x, s in seeds_ds]}")
             for k, (sy2, sx2, _) in enumerate(seeds_ds, 1):
-                _run_stage1_sheet(f"{scroll}_m7_s{k}_z{z_mid}", scroll, vol_id, sp_um, arr_ct, arr_surf, (z_mid, sy2 * 2, sx2 * 2), check_gate1=False)
+                _run_stage1_sheet(f"{scroll}_m7_s{k}_z{z_mid}", scroll, vol_id, sp_um, arr_ct, arr_surf, (z_mid, sy2 * scale_seed, sx2 * scale_seed), check_gate1=False)
         except Exception as exc:
             print(f"  [{scroll}] ERROR: {exc}")
 
