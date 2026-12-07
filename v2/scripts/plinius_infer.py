@@ -72,6 +72,49 @@ RELEASE_FILENAMES: dict[str, str] = {
     "p3b": "plinius_p3b_stos_fs4.pt",
 }
 
+RELEASE_V6_FILENAMES: dict[str, str] = {
+    "g256_v61": "plinius_g256_v61.pt",
+    "dino_v6": "plinius_dino_9p6um_v6.pt",
+    "hires_v6": "plinius_hires_fs2_v6.pt",
+}
+
+
+def _resolve_v6_member_paths(
+    *,
+    release_dir: Path | None,
+    hf_repo: str | None,
+    drive_root: Path | None,
+    ckpt_dir: Path,
+) -> tuple[dict[str, Path], dict[str, Any]]:
+    """Resolve the 3 Plinius-3D-v6.1 checkpoint files + Platt calibration manifest."""
+    manifest_data: dict[str, Any] = {}
+    if hf_repo:
+        from huggingface_hub import hf_hub_download  # type: ignore
+
+        dl_dir = ckpt_dir / "plinius_v6_release"
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        paths = {
+            k: Path(hf_hub_download(repo_id=hf_repo, filename=fn, local_dir=str(dl_dir), token=os.environ.get("HF_TOKEN")))
+            for k, fn in RELEASE_V6_FILENAMES.items()
+        }
+        try:
+            mp = Path(hf_hub_download(repo_id=hf_repo, filename="manifest.json", local_dir=str(dl_dir), token=os.environ.get("HF_TOKEN")))
+            manifest_data = json.loads(mp.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+        return paths, manifest_data
+    cand_dirs = []
+    if release_dir is not None:
+        cand_dirs.append(release_dir)
+    if drive_root is not None:
+        cand_dirs.append(drive_root / "releases" / "plinius_3d_v6_submission")
+    for rd in cand_dirs:
+        if (rd / RELEASE_V6_FILENAMES["g256_v61"]).exists():
+            if (rd / "manifest.json").exists():
+                manifest_data = json.loads((rd / "manifest.json").read_text(encoding="utf-8"))
+            return {k: rd / fn for k, fn in RELEASE_V6_FILENAMES.items()}, manifest_data
+    raise FileNotFoundError("Provide --release-dir, --hf-repo, or --drive-root containing Plinius-3D-v6.1 weights.")
+
 
 # `resolve_pr2857_crop_side` and `_center_subcrop` are imported from `herculaneum_v2.plinius_submit` (unit-tested).
 
@@ -250,6 +293,136 @@ class PliniusV5Engine:
         return lg_core[0, 0].cpu().numpy().astype(np.float32)
 
 
+class PliniusV6Engine:
+    """Strict single-crop (<= 2.50 mm PR #2857) Plinius-3D-v6.1 Native 113/116 keV + g256 Compass-RoPE Engine."""
+
+    def __init__(
+        self,
+        *,
+        member_paths: dict[str, Path],
+        manifest_data: dict[str, Any],
+        ckpt_dir: Path,
+        villa_root: str = "/content/villa",
+        dinovol_refactor_root: str = "/content/villa_dinovol_refactor",
+    ) -> None:
+        from herculaneum_v2.dinovol_loader import load_dinovol_g256_backbone, robust_normalize_ct_3d
+        from run_phase5a_scale_loso_colab import PliniusDino9p6V2Model  # type: ignore
+        from run_phase8c_plinius_v6_native_colab import PliniusG256V6Model, _ensure_dinovol_refactor_repo  # type: ignore
+
+        self._robust_norm = robust_normalize_ct_3d
+        profile = select_gpu_profile()
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.amp_dtype = torch.bfloat16 if profile.precision == "bfloat16" else torch.float16
+        self.use_amp = self.device.type == "cuda"
+
+        self.weights = manifest_data.get(
+            "ensemble_weights",
+            {"g256_160": 0.25, "g256_224": 0.15, "dino_128": 0.35, "hires_160": 0.15, "hires_224": 0.10},
+        )
+        self.platt = manifest_data.get("platt_calibration", {})
+        self.prior_shift = float(manifest_data.get("prior_shift", -1.0))
+
+        stos_ckpt = _ensure_hf_ckpt("stos", ckpt_dir)
+        dino_ckpt = _ensure_hf_ckpt("dinovol_9p6um", ckpt_dir)
+        g256_ckpt = _ensure_hf_ckpt("dinovol_g256", ckpt_dir)
+        ref_root = _ensure_dinovol_refactor_repo(Path(dinovol_refactor_root))
+        self.sm = load_stos_model_module(villa_root)
+
+        # 1. DINO-9p6um-v6 (128^3 core)
+        ld = load_dinovol_backbone(dino_ckpt, device=self.device, villa_root=villa_root, spatial_shape=(128, 128, 128), freeze=True, load_dense_head=True)
+        self.m_dino = PliniusDino9p6V2Model(ld, unfreeze_last_blocks=3).to(self.device)
+        self.m_dino.load_state_dict(torch.load(member_paths["dino_v6"], map_location="cpu", weights_only=False)["trainable_state"], strict=False)
+        self.m_dino.eval()
+
+        # 2. G256-v6.1 (Compass-RoPE QK-Norm 781k, dynamic 160^3 & 224^3!)
+        lg = load_dinovol_g256_backbone(g256_ckpt, device=self.device, dinovol_refactor_root=ref_root, spatial_shape=(160, 160, 160), freeze=True, load_dense_head=True, attention_backend="efficient")
+        self.m_g256 = PliniusG256V6Model(lg, unfreeze_last_blocks=3).to(self.device)
+        self.m_g256.load_state_dict(torch.load(member_paths["g256_v61"], map_location="cpu", weights_only=False)["trainable_state"], strict=False)
+        self.m_g256.eval()
+
+        # 3. HiRes-fs2-v6 (stride-2 3D CNN, dynamic 160^3 & 224^3!)
+        sb, _ = self.sm.load_checkpoint(stos_ckpt, weights="teacher", device=self.device)
+        self.m_hires = PliniusV2Model(sb, skip_channels=24).to(self.device)
+        self.m_hires.load_state_dict(torch.load(member_paths["hires_v6"], map_location="cpu", weights_only=False)["plinius_v2_state"], strict=True)
+        self.m_hires.eval()
+
+        q_ax = (np.arange(32, dtype=np.float32) + 0.5) * 4.0
+        qz, qy, qx = np.meshgrid(q_ax, q_ax, q_ax, indexing="ij")
+        self.q_pts_128 = torch.from_numpy(np.stack([qz.ravel(), qy.ravel(), qx.ravel()], axis=1)).to(self.device)
+
+    def _cal(self, t: torch.Tensor, key: str) -> torch.Tensor:
+        if key in self.platt:
+            return float(self.platt[key]["a"]) * t + float(self.platt[key]["b"])
+        return t
+
+    @torch.no_grad()
+    def predict_single_crop_3d(
+        self,
+        crop_u8: np.ndarray,
+        *,
+        spacing_um: float,
+        output_stride: int = 2,
+    ) -> np.ndarray:
+        """STRICT SINGLE-CROP PR #2857 INFERENCE: predicts calibrated ink logits for the inner 128^3 core
+        using ONLY voxels strictly inside `crop_u8` (<= 224^3, <= 2.50 mm)!
+        """
+        side = int(crop_u8.shape[0])
+        assert crop_u8.shape == (side, side, side), f"Expected cubic crop, got {crop_u8.shape}"
+        resolve_pr2857_crop_side(side, spacing_um)
+        g_core = 128 // output_stride
+        if int(crop_u8.max()) == 0:
+            return np.full((g_core, g_core, g_core), -10.0, dtype=np.float32)
+
+        sp_t = torch.tensor([float(spacing_um)], dtype=torch.float32, device=self.device)
+        c128 = _center_subcrop(crop_u8, 128)
+        with torch.amp.autocast(device_type=self.device.type, dtype=self.amp_dtype, enabled=self.use_amp):
+            # 1. DINO-128-v6 on inner 128^3 core
+            ct128 = torch.from_numpy(c128.astype(np.float32) / 255.0).unsqueeze(0).to(self.device)
+            lg_d = self._cal(self.m_dino.forward_ink(ct128, [self.q_pts_128]).float(), "dino_128").view(1, 1, 32, 32, 32)
+            lg_d = F.interpolate(lg_d, size=(g_core, g_core, g_core), mode="trilinear", align_corners=False)
+
+            # 2. G256-v6.1 on inner 160^3 AND full crop (224^3 when side>=224!)
+            def _g256_core(sub_u8: np.ndarray, key: str) -> torch.Tensor:
+                off = float((sub_u8.shape[0] - 128) // 2)
+                cn = self._robust_norm(sub_u8)
+                ct_t = torch.from_numpy(cn).unsqueeze(0).to(self.device)
+                lg = self._cal(self.m_g256.forward_ink(ct_t, [self.q_pts_128 + off]).float(), key).view(1, 1, 32, 32, 32)
+                return F.interpolate(lg, size=(g_core, g_core, g_core), mode="trilinear", align_corners=False)
+
+            def _hires_core(sub_u8: np.ndarray, key: str) -> torch.Tensor:
+                s_sub = sub_u8.shape[0]
+                ct_t = torch.from_numpy(sub_u8.astype(np.float32) / 255.0).unsqueeze(0).to(self.device)
+                val_t = torch.from_numpy(sub_u8 > 0).unsqueeze(0).to(self.device)
+                f = self.m_hires(ct_t, val_t, sp_t)
+                _, C, fd, fh, fw = f.shape
+                lg = self._cal(self.sm.ink_logits(self.m_hires.stos.ink, f.permute(0, 2, 3, 4, 1).reshape(-1, C)).float(), key).view(1, 1, fd, fh, fw)
+                g_sub = s_sub // output_stride
+                if (fd, fh, fw) != (g_sub, g_sub, g_sub):
+                    lg = F.interpolate(lg, size=(g_sub, g_sub, g_sub), mode="trilinear", align_corners=False)
+                o = (g_sub - g_core) // 2
+                return lg[:, :, o : o + g_core, o : o + g_core, o : o + g_core]
+
+            w = self.weights
+            if side >= 160:
+                c160 = _center_subcrop(crop_u8, 160)
+                lg_core = (
+                    float(w.get("dino_128", 0.35)) * lg_d
+                    + float(w.get("g256_160", 0.25)) * _g256_core(c160, "g256_160")
+                    + float(w.get("g256_224", 0.15)) * _g256_core(crop_u8, "g256_224")
+                    + float(w.get("hires_160", 0.15)) * _hires_core(c160, "hires_160")
+                    + float(w.get("hires_224", 0.10)) * _hires_core(crop_u8, "hires_224")
+                    + self.prior_shift
+                )
+            else:
+                lg_core = (
+                    float(w.get("dino_128", 0.35)) * lg_d
+                    + float(w.get("g256_160", 0.25) + w.get("g256_224", 0.15)) * _g256_core(c128, "g256_160")
+                    + float(w.get("hires_160", 0.15) + w.get("hires_224", 0.10)) * _hires_core(c128, "hires_160")
+                    + self.prior_shift
+                )
+        return lg_core[0, 0].cpu().numpy().astype(np.float32)
+
+
 def _infer_cnn_logits_at_side(
     raw_u8: np.ndarray,
     model: Any,
@@ -311,17 +484,21 @@ def infer_plinius_volume(
     villa_root: str = "/content/villa",
     output_stride: int = 2,
     core_step: int = 64,
-    engine: PliniusV5Engine | None = None,
+    engine: PliniusV5Engine | PliniusV6Engine | None = None,
     z_context_above: int = 0,
     z_context_below: int = 0,
 ) -> tuple[np.ndarray, float, int]:
     """Run strict PR #2857 single-crop Gaussian-blended 3D volumetric inference on a CT slab."""
-    req_side = 224 if mode == "v5" else 128
+    req_side = 224 if mode in ("v5", "v6") else 128
     max_side, crop_mm = resolve_pr2857_crop_side(req_side, spacing_um)
     if engine is None:
         print(f"[Plinius-3D-{mode}] PR #2857 PASS: single-crop {max_side}^3 @ {spacing_um:.3f} um = {crop_mm:.3f} mm <= {MAX_PHYSICAL_CROP_MM_PR2857:.2f} mm")
-        member_paths = _resolve_member_paths(release_dir=release_dir, hf_repo=hf_repo, drive_root=drive_root, ckpt_dir=ckpt_dir)
-        engine = PliniusV5Engine(mode=mode, member_paths=member_paths, ckpt_dir=ckpt_dir, villa_root=villa_root)
+        if mode == "v6":
+            mp6, mf6 = _resolve_v6_member_paths(release_dir=release_dir, hf_repo=hf_repo, drive_root=drive_root, ckpt_dir=ckpt_dir)
+            engine = PliniusV6Engine(member_paths=mp6, manifest_data=mf6, ckpt_dir=ckpt_dir, villa_root=villa_root)
+        else:
+            member_paths = _resolve_member_paths(release_dir=release_dir, hf_repo=hf_repo, drive_root=drive_root, ckpt_dir=ckpt_dir)
+            engine = PliniusV5Engine(mode=mode, member_paths=member_paths, ckpt_dir=ckpt_dir, villa_root=villa_root)
 
     # raw_u8 may include real Z context slices above/below the target slab for seamless multi-slab streaming
     D_tot, H, W = raw_u8.shape
@@ -373,8 +550,8 @@ def _write_community_zarr(prob_DHW: np.ndarray, out_zarr: Path) -> None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Plinius-3D-v5 PR #2857-compliant Volumetric 3D Ink Inference CLI")
-    p.add_argument("--mode", choices=["v5", "v3"], default="v5")
+    p = argparse.ArgumentParser(description="Plinius-3D (v6/v5/v3) PR #2857-compliant Volumetric 3D Ink Inference CLI")
+    p.add_argument("--mode", choices=["v6", "v5", "v3"], default="v6")
     p.add_argument("--zarr-url", required=True, help="S3 OME-Zarr URL or local Zarr path")
     p.add_argument("--resolution", type=int, default=0, help="OME-Zarr pyramid level (default 0 for native 8-9.6 um scans)")
     roi_grp = p.add_mutually_exclusive_group(required=True)
@@ -413,11 +590,15 @@ def main() -> None:
     os_st = args.output_stride
     oD, oH, oW = (z1 - z0) // os_st, (y1 - y0) // os_st, (x1 - x0) // os_st
 
-    req_side = 224 if args.mode == "v5" else 128
+    req_side = 224 if args.mode in ("v5", "v6") else 128
     max_side, crop_mm = resolve_pr2857_crop_side(req_side, args.spacing_um)
     print(f"[Plinius-3D-{args.mode}] PR #2857 PASS: single-crop {max_side}^3 @ {args.spacing_um:.3f} um = {crop_mm:.3f} mm <= {MAX_PHYSICAL_CROP_MM_PR2857:.2f} mm")
-    member_paths = _resolve_member_paths(release_dir=rel_dir, hf_repo=args.hf_repo, drive_root=drv_root, ckpt_dir=Path(args.ckpt_dir))
-    engine = PliniusV5Engine(mode=args.mode, member_paths=member_paths, ckpt_dir=Path(args.ckpt_dir))
+    if args.mode == "v6":
+        mp6, mf6 = _resolve_v6_member_paths(release_dir=rel_dir, hf_repo=args.hf_repo, drive_root=drv_root, ckpt_dir=Path(args.ckpt_dir))
+        engine: PliniusV5Engine | PliniusV6Engine = PliniusV6Engine(member_paths=mp6, manifest_data=mf6, ckpt_dir=Path(args.ckpt_dir))
+    else:
+        member_paths = _resolve_member_paths(release_dir=rel_dir, hf_repo=args.hf_repo, drive_root=drv_root, ckpt_dir=Path(args.ckpt_dir))
+        engine = PliniusV5Engine(mode=args.mode, member_paths=member_paths, ckpt_dir=Path(args.ckpt_dir))
 
     if args.out_zarr:
         import zarr  # type: ignore
@@ -465,8 +646,13 @@ def main() -> None:
     if prob_full is not None:
         np.savez_compressed(out / f"plinius_{args.mode}_prob.npz", prob_DHW=prob_full, bbox_zyx=np.array([z0, y0, x0, z1, y1, x1], dtype=np.int64))
 
+    model_label = {
+        "v6": "Plinius-3D-v6.1-Native113keV-G256-CompassRoPE",
+        "v5": "Plinius-3D-v5-Asymmetric-MultiFOV",
+        "v3": "Plinius-3D-v3-Champion-D",
+    }[args.mode]
     meta = {
-        "model": "Plinius-3D-v5-Asymmetric-MultiFOV" if args.mode == "v5" else "Plinius-3D-v3-Champion-D",
+        "model": model_label,
         "mode": args.mode,
         "zarr_url": args.zarr_url,
         "bbox_zyx": [z0, y0, x0, z1, y1, x1],
