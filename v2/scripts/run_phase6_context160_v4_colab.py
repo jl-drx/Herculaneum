@@ -93,13 +93,12 @@ def _expand_exact_samples_to_side(
 ) -> list[CropSample]:
     """Expand existing 128^3 crops to 160^3 around the EXACT SAME anchors, preserving 1-to-1 points!"""
     target_dir.mkdir(parents=True, exist_ok=True)
-    # Open each needed scroll's level-2 zarr once
+    # Open each needed scroll's level-2 (8.86-9.60 um) zarr once — ALL 6 STOS_SCROLL_VOLUMES_2P4UM are 2.4 um scans!
     zarr_cache: dict[str, Any] = {}
     for s in ref_samples:
         if s.scroll not in zarr_cache:
-            url, native_sp = STOS_SCROLL_VOLUMES_2P4UM[s.scroll]
-            res_lvl = 0 if float(native_sp) >= 7.0 else 2
-            zarr_cache[s.scroll] = open_s3_zarr_array(url, resolution=res_lvl)
+            url, _ = STOS_SCROLL_VOLUMES_2P4UM[s.scroll]
+            zarr_cache[s.scroll] = open_s3_zarr_array(url, resolution=2)
 
     def _one(idx_s: tuple[int, CropSample]) -> CropSample:
         i, s = idx_s
@@ -113,26 +112,32 @@ def _expand_exact_samples_to_side(
         origin = parse_crop_origin_zyx(s.crop_path)
         assert origin is not None, f"Cannot parse origin from {s.crop_path}"
         oz0, oy0, ox0 = origin
-        nz0, ny0, nx0 = oz0 - pad, oy0 - pad, ox0 - pad
+        arr = zarr_cache[s.scroll]
+        Z, Y, X = (int(v) for v in arr.shape)
+        nz0 = max(0, min(max(0, Z - target_side), oz0 - pad))
+        ny0 = max(0, min(max(0, Y - target_side), oy0 - pad))
+        nx0 = max(0, min(max(0, X - target_side), ox0 - pad))
+        dz, dy, dx = oz0 - nz0, oy0 - ny0, ox0 - nx0
 
         out_path = target_dir / f"{s.scroll}_s{target_side}_{i:04d}_z{nz0}_y{ny0}_x{nx0}.npz"
         if not out_path.exists():
-            arr = zarr_cache[s.scroll]
-            Z, Y, X = (int(v) for v in arr.shape)
-            ct_big = np.zeros((target_side, target_side, target_side), dtype=np.uint8)
+            ct_big = np.asarray(
+                arr[nz0 : nz0 + target_side, ny0 : ny0 + target_side, nx0 : nx0 + target_side],
+                dtype=np.uint8,
+            )
+            if ct_big.shape != (target_side, target_side, target_side):
+                ct_big = np.pad(ct_big, [(0, target_side - d) for d in ct_big.shape], mode="constant")
 
-            sz0, sz1 = max(0, nz0), min(Z, nz0 + target_side)
-            sy0, sy1 = max(0, ny0), min(Y, ny0 + target_side)
-            sx0, sx1 = max(0, nx0), min(X, nx0 + target_side)
-            if sz1 > sz0 and sy1 > sy0 and sx1 > sx0:
-                ct_big[
-                    sz0 - nz0 : sz1 - nz0,
-                    sy0 - ny0 : sy1 - ny0,
-                    sx0 - nx0 : sx1 - nx0,
-                ] = np.asarray(arr[sz0:sz1, sy0:sy1, sx0:sx1], dtype=np.uint8)
+            # Bit-for-bit mathematical proof that the 128^3 interior matches locked Phase 3/5 crops!
+            center = ct_big[dz : dz + ref_side, dy : dy + ref_side, dx : dx + ref_side]
+            if not np.array_equal(center, ref_ct):
+                diff = float(np.abs(center.astype(np.float32) - ref_ct.astype(np.float32)).mean())
+                raise RuntimeError(
+                    f"160^3 expansion mismatch on {s.crop_path} (origin={origin}, new={(nz0,ny0,nx0)}): mean_abs_diff={diff:.4f}"
+                )
 
-            # Shift the EXACT same labeled points by +pad so point indices match 1-to-1 with 128^3!
-            shifted_pts = ref_pts + float(pad)
+            # Shift the EXACT same labeled points by +(dz, dy, dx) so point indices match 1-to-1 with 128^3!
+            shifted_pts = ref_pts + np.array([dz, dy, dx], dtype=np.float32)
             np.savez_compressed(out_path, ct_u8=ct_big, pts_zyx=shifted_pts, cls_id=ref_cls)
 
         return replace(s, crop_path=out_path)
@@ -263,8 +268,8 @@ def main() -> None:
     splits_160 = materialize_160_dataset(
         splits_p3=splits_p3,
         splits_p5_train=splits_p5["train"],
-        cache_dir=cache_dir / "crops_9um_160",
-        drive_tar_path=drive_root / "cache" / "crops_9um_160_s606.tar",
+        cache_dir=cache_dir / "crops_9um_160_verified",
+        drive_tar_path=drive_root / "cache" / "crops_9um_160_s606_verified.tar",
         max_workers=12,
     )
 
@@ -390,6 +395,8 @@ def main() -> None:
                 else:
                     ema_d[k].copy_(sd[k])
 
+        if step % 50 == 0 and step % eval_d != 0:
+            print(f"[Plinius-DINO-v4-160] step={step}/{steps_d} | loss={tot_l:.4f} | elapsed={time.time()-t_d:.1f}s")
         if step % eval_d == 0 or step == steps_d:
             orig = {k: m_dino.state_dict()[k].detach().clone() for k in ema_d}
             m_dino.load_state_dict(ema_d, strict=False)
@@ -519,6 +526,8 @@ def main() -> None:
                 else:
                     ema_h[k].copy_(v)
 
+        if step % 50 == 0 and step % eval_h != 0:
+            print(f"[Plinius-HiRes-fs2-v4-160] step={step}/{steps_h} | loss={tot_l:.4f} | elapsed={time.time()-t_h:.1f}s")
         if step % eval_h == 0 or step == steps_h:
             orig = {k: v.detach().clone() for k, v in m_hires.state_dict().items()}
             m_hires.load_state_dict(ema_h, strict=True)
