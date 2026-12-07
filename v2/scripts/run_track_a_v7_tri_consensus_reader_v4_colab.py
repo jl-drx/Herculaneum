@@ -73,7 +73,7 @@ def load_vesuvius_2d_reader(repo_id: str, filename: str, ckpt_dir: Path, device:
     model = make_model(cfg)
     model.load_state_dict(ck["model"], strict=True)
     model = model.to(device).eval()
-    ps = tuple(int(v) for v in cfg.patch_size)
+    ps = tuple(int(v) for v in cfg_raw.get("patch_size", (17, 384, 384)))
     norm_mode = str(cfg_raw.get("image_normalization", {}).get("mode", "robust_mad"))
     return model, ps, norm_mode
 
