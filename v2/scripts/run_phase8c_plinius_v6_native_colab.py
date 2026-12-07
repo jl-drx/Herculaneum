@@ -483,7 +483,7 @@ def main() -> None:
         from run_phase6_context160_v4_colab import _expand_exact_samples_to_side  # type: ignore
 
         val24_224 = _expand_exact_samples_to_side(splits_p3["val"], val224_24_dir, target_side=224, max_workers=10)
-        val224_24_idx.write_text(json.dumps([asdict(s) for s in val24_224], indent=2))
+        val224_24_idx.write_text(json.dumps([asdict(s) for s in val24_224], indent=2, default=str))
     print(f"[2.4->9.6um] train_160={len(splits_160['train'])} | val_128={len(splits_p3['val'])} | val_160={len(splits_160['val'])} | val_224={len(val24_224)}")
 
     # Preload training pools into RAM (~1.5 GB total, instant sampling!)
@@ -966,7 +966,7 @@ def main() -> None:
         pstr = " | ".join(f"{k}({ps[k]['ap']:.3f}/{ps[k]['roc_auc']:.3f})" for k in sorted(ps))
         print(f"  {name:24s} | AP={res['equal_parent_ap']:.4f} AUC={res['equal_parent_auc']:.4f} FPR={res['no_ink_fpr_at_05']:.4f} FPR@80R={res.get('fpr_at_80_recall')} | {pstr}")
 
-    (out_dir / "PLINIUS_3D_V6_DUAL_BENCHMARK.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    (out_dir / "PLINIUS_3D_V6_DUAL_BENCHMARK.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
     print(f"\n=== PHASE 8C PLINIUS-3D-v6 COMPLETE ({time.time()-t0:.1f}s) | Saved {out_dir / 'PLINIUS_3D_V6_DUAL_BENCHMARK.json'} ===")
 
 
