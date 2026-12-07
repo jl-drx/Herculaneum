@@ -287,7 +287,11 @@ def main() -> None:
     amp_dtype = torch.bfloat16 if profile.precision == "bfloat16" else torch.float16
     print(f"=== TRACK A v13B: TRAIN NATIVE 113/116 keV Plinius-Surface-116keV (Track-A-Only!) | GPU={profile.tier} ===", flush=True)
 
-    meta_raw = json.loads(_fetch_bytes_retry(S3_METADATA_URL).decode("utf-8"))
+    import gzip
+    raw_meta = _fetch_bytes_retry(S3_METADATA_URL)
+    if raw_meta[:2] == b"\x1f\x8b":
+        raw_meta = gzip.decompress(raw_meta)
+    meta_raw = json.loads(raw_meta.decode("utf-8"))
     meta = meta_raw.get("samples", meta_raw)
     rng = random.Random(20261207)
 
