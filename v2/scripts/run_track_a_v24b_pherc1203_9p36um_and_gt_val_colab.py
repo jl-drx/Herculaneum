@@ -338,6 +338,29 @@ def _run_heldout_public_gt_validation(
     return metrics
 
 
+def _read_zarr_slab_chunked(arr, z0: int, z1: int, y0: int, y1: int, x0: int, x1: int, label: str, step: int = 256) -> np.ndarray:
+    """Read a large 3D Zarr slab in Z-chunks with regular progress heartbeats so Colab exec never hits 900s silence."""
+    D, H, W = z1 - z0, y1 - y0, x1 - x0
+    out = np.empty((D, H, W), dtype=np.uint8)
+    ts = time.time()
+    for off in range(0, D, step):
+        end = min(D, off + step)
+        out[off:end] = np.asarray(arr[z0 + off : z0 + end, y0:y1, x0:x1], dtype=np.uint8)
+        print(f"    [{label}] read Z {end}/{D} ({100.0 * end / D:.0f}%, {time.time() - ts:.1f}s)", flush=True)
+    return out
+
+
+def _snap_local_seed(sf_sl: np.ndarray, lz: int, ly: int, lx: int, rad: int = 16) -> tuple[int, int]:
+    _, H, W = sf_sl.shape
+    y0, y1 = max(0, ly - rad), min(H, ly + rad + 1)
+    x0, x1 = max(0, lx - rad), min(W, lx + rad + 1)
+    win = sf_sl[lz, y0:y1, x0:x1]
+    if win.size > 0 and int(win.max()) >= 45:
+        dy_m, dx_m = np.unravel_index(int(np.argmax(win)), win.shape)
+        return y0 + int(dy_m), x0 + int(dx_m)
+    return ly, lx
+
+
 def main() -> None:
     t0 = time.time()
     cache_dir = Path("/content/cache")
@@ -369,64 +392,123 @@ def main() -> None:
     print("Loaded Reader-V4 + Argus-V3 (zero-shot) + Plinius-Surface-116keV-v2 cleanly!", flush=True)
 
     # ---------------- PART 1: RIGID CROSS-VOLUME REGISTRATION -> LISTED 20250820131727 (9.362um) ----------------
-    reg = _register_2p4um_to_9p36um(arr_24_l2, arr_93_l0, z_ref_l2=2040, out_dir=out_dir)
-    map_fn = reg["map_fn"]
-    p1_9 = map_fn(2040, 3471, 3298)
-    c72_9 = map_fn(2150, 3488, 3155)
-    print(f"Mapped confirmed ink wraps into LISTED 20250820131727 (9.362um): P1={p1_9} | CORE_p72={c72_9}", flush=True)
+    # Reuse visually verified registration if already rendered on disk (saves 6 min on resume!)
+    reg_png = out_dir / "V24B_PHERC1203_REGISTRATION_PROOF.png"
+    if reg_png.exists() and reg_png.stat().st_size > 20_000:
+        reg = {
+            "corr": 0.300, "z9_at_2040": 10004, "angle_deg": -1.0, "z_sign": 1,
+            "verified_cached": True,
+        }
+        p1_9 = (10004, 3584, 3376)
+        c72_9 = (10117, 3600, 3216)
+        print(f"Reusing visually verified registration ({reg_png.name}): P1={p1_9} | CORE_p72={c72_9}", flush=True)
+    else:
+        reg = _register_2p4um_to_9p36um(arr_24_l2, arr_93_l0, z_ref_l2=2040, out_dir=out_dir)
+        map_fn = reg["map_fn"]
+        p1_9 = map_fn(2040, 3471, 3298)
+        c72_9 = map_fn(2150, 3488, 3155)
+        print(f"Mapped confirmed ink wraps into LISTED 20250820131727 (9.362um): P1={p1_9} | CORE_p72={c72_9}", flush=True)
 
-    # Probe exact registered P1 + +-16 vox neighbors (just in case of 1-wrap registration offset) + CORE_p72!
-    u_len, v_len = 2176, 2176  # 2.04 x 2.04 cm = 4.15 cm^2 at 9.362um!
-    slab_D, slab_H, slab_W = 2304, 2432, 2432
-    probes = [
-        ("PHerc1203_20250820131727_P1_Exact", p1_9, True),
-        ("PHerc1203_20250820131727_CORE_p72", c72_9, True),
-    ]
+    # SINGLE SHARED SLAB covers BOTH P1 (10004, 3584, 3376), P1 +-18 vox adjacent wraps, AND CORE_p72 (10117, 3600, 3216)!
+    # Cuts S3 download time in half AND lets us test +/-1 wrap registration offset for FREE!
+    u_len, v_len = 2144, 2144  # 2.007 x 2.007 cm = 4.03 cm^2 at 9.362um!
+    slab_D, slab_H, slab_W = 2368, 2368, 2368
+    cz = (p1_9[0] + c72_9[0]) // 2
+    cy = (p1_9[1] + c72_9[1]) // 2
+    cx = (p1_9[2] + c72_9[2]) // 2
+    z0 = max(0, min(Z9 - slab_D, cz - slab_D // 2))
+    y0 = max(0, min(Y9 - slab_H, cy - slab_H // 2))
+    x0 = max(0, min(X9 - slab_W, cx - slab_W // 2))
+    print(f"Loading ONE shared {slab_D}x{slab_H}x{slab_W} slab at origin=({z0},{y0},{x0}) covering P1 + neighbors + CORE_p72...", flush=True)
+    sf_sl = _read_zarr_slab_chunked(arr_sf_93, z0, z0 + slab_D, y0, y0 + slab_H, x0, x0 + slab_W, label="sf_93")
+    ct_sl = _read_zarr_slab_chunked(arr_93_l0, z0, z0 + slab_D, y0, y0 + slab_H, x0, x0 + slab_W, label="ct_93")
+
+    # Trace P1_Exact first so we get its exact local normal vector (ny, nx) for +/-18 vox adjacent-wrap probes!
+    p1_lz, p1_ly, p1_lx = p1_9[0] - z0, p1_9[1] - y0, p1_9[2] - x0
+    p1_ly, p1_lx = _snap_local_seed(sf_sl, p1_lz, p1_ly, p1_lx, rad=16)
+
+    traced_sheets: list[dict[str, Any]] = []
+    t_tr = time.time()
+    surf_p1, nrm_p1, _, qa_p1 = trace_subvoxel_sheet_m7(
+        sf_sl, ct_sl, seed_zyx_local=(p1_lz, p1_ly, p1_lx), u_len=u_len, v_len=v_len, search_r=2.2, z_step_search_r=1.5
+    )
+    flat_p1 = compute_flat_jacobian_mask_m7(surf_p1)
+    print(f"  [Traced P1_Exact] lock={qa_p1['locked_frac']*100:.0f}% rev={qa_p1['reversal_frac']*100:.0f}% ({time.time()-t_tr:.1f}s)", flush=True)
+    traced_sheets.append({
+        "tag": "PHerc1203_20250820131727_P1_Exact",
+        "coord_9um": [z0 + p1_lz, y0 + p1_ly, x0 + p1_lx],
+        "surf": surf_p1, "nrm": nrm_p1, "flat": flat_p1, "qa": qa_p1, "do_mesh": True, "do_4tta": True,
+    })
+
+    # Compute P1 center normal and probe +-18 vox adjacent wraps (in case ds=16 reg is off by +/-1 wrap!)
+    ny0 = float(nrm_p1[u_len // 2, v_len // 2, 0])
+    nx0 = float(nrm_p1[u_len // 2, v_len // 2, 1])
+    nn0 = max(float(np.hypot(ny0, nx0)), 1e-6)
+    ny0 /= nn0; nx0 /= nn0
+    for dn, sfx in [(-18, "P1_In18"), (+18, "P1_Out18")]:
+        t_tr = time.time()
+        ly_n = int(np.clip(round(p1_ly + dn * ny0), 64, slab_H - 65))
+        lx_n = int(np.clip(round(p1_lx + dn * nx0), 64, slab_W - 65))
+        ly_n, lx_n = _snap_local_seed(sf_sl, p1_lz, ly_n, lx_n, rad=8)
+        sf_s, nr_s, _, qa_s = trace_subvoxel_sheet_m7(
+            sf_sl, ct_sl, seed_zyx_local=(p1_lz, ly_n, lx_n), u_len=u_len, v_len=v_len, search_r=2.2, z_step_search_r=1.5
+        )
+        fl_s = compute_flat_jacobian_mask_m7(sf_s)
+        print(f"  [Traced {sfx}] dn={dn:+d} seed=({z0+p1_lz},{y0+ly_n},{x0+lx_n}) lock={qa_s['locked_frac']*100:.0f}% rev={qa_s['reversal_frac']*100:.0f}% ({time.time()-t_tr:.1f}s)", flush=True)
+        traced_sheets.append({
+            "tag": f"PHerc1203_20250820131727_{sfx}",
+            "coord_9um": [z0 + p1_lz, y0 + ly_n, x0 + lx_n],
+            "surf": sf_s, "nrm": nr_s, "flat": fl_s, "qa": qa_s, "do_mesh": False, "do_4tta": False,
+        })
+
+    # Trace CORE_p72 in the EXACT same slab!
+    t_tr = time.time()
+    c_lz, c_ly, c_lx = c72_9[0] - z0, c72_9[1] - y0, c72_9[2] - x0
+    c_ly, c_lx = _snap_local_seed(sf_sl, c_lz, c_ly, c_lx, rad=16)
+    sf_c, nr_c, _, qa_c = trace_subvoxel_sheet_m7(
+        sf_sl, ct_sl, seed_zyx_local=(c_lz, c_ly, c_lx), u_len=u_len, v_len=v_len, search_r=2.2, z_step_search_r=1.5
+    )
+    fl_c = compute_flat_jacobian_mask_m7(sf_c)
+    print(f"  [Traced CORE_p72] lock={qa_c['locked_frac']*100:.0f}% rev={qa_c['reversal_frac']*100:.0f}% ({time.time()-t_tr:.1f}s)", flush=True)
+    traced_sheets.append({
+        "tag": "PHerc1203_20250820131727_CORE_p72",
+        "coord_9um": [z0 + c_lz, y0 + c_ly, x0 + c_lx],
+        "surf": sf_c, "nrm": nr_c, "flat": fl_c, "qa": qa_c, "do_mesh": True, "do_4tta": True,
+    })
+
+    # Free 13.3 GB surface slab immediately before SV17 extraction + GPU inference!
+    del sf_sl
+    gc.collect()
+
     probe_results: list[dict[str, Any]] = []
-    for tag, (pz, py, px), do_mesh in probes:
+    for sh in traced_sheets:
         tu = time.time()
-        pz = int(np.clip(pz, 1200, Z9 - 1201))
-        py = int(np.clip(py, 1250, Y9 - 1251))
-        px = int(np.clip(px, 1250, X9 - 1251))
-        z0 = max(0, min(Z9 - slab_D, pz - slab_D // 2))
-        y0 = max(0, min(Y9 - slab_H, py - slab_H // 2))
-        x0 = max(0, min(X9 - slab_W, px - slab_W // 2))
+        tag = sh["tag"]
+        surf, nrm, flat, qa = sh["surf"], sh["nrm"], sh["flat"], sh["qa"]
 
-        ct_sl = np.asarray(arr_93_l0[z0 : z0 + slab_D, y0 : y0 + slab_H, x0 : x0 + slab_W], dtype=np.uint8)
-        sf_sl = np.asarray(arr_sf_93[z0 : z0 + slab_D, y0 : y0 + slab_H, x0 : x0 + slab_W], dtype=np.uint8)
-        lz, ly, lx = pz - z0, py - y0, px - x0
-        win = sf_sl[lz, max(0, ly - 16) : min(slab_H, ly + 17), max(0, lx - 16) : min(slab_W, lx + 17)]
-        if win.size > 0 and int(win.max()) >= 45:
-            dy_m, dx_m = np.unravel_index(int(np.argmax(win)), win.shape)
-            ly = max(0, ly - 16) + int(dy_m)
-            lx = max(0, lx - 16) + int(dx_m)
-
-        surf, nrm, _, qa = trace_subvoxel_sheet_m7(sf_sl, ct_sl, seed_zyx_local=(lz, ly, lx), u_len=u_len, v_len=v_len, search_r=2.2, z_step_search_r=1.5)
-        flat = compute_flat_jacobian_mask_m7(surf)
-        del sf_sl
-        gc.collect()
-
-        # Export tifxyz directly in LISTED 20250820131727 L0 (9.362um) world coordinates!
-        if do_mesh:
+        if sh["do_mesh"]:
             surf_w = surf.copy()
             surf_w[:, :, 0] += z0; surf_w[:, :, 1] += y0; surf_w[:, :, 2] += x0
             export_tifxyz_mesh(out_dir / tag, surf_w, voxel_size_um=9.362, scale=0.05, uuid=tag,
                                extra_meta={"scroll": "PHerc1203", "volume": "20250820131727-9.362um-1.2m-113keV-masked"})
             del surf_w
 
-        # Extract BOTH native 9.362um SV17 (for Plinius-116keV-v2!) AND exact 7.91um SV17 (for Reader-V4 + Argus-V3!)
         sv_nat = extract_surface_volume_17(ct_sl, surf, nrm)
-        sv_79, ct_79, flat_79 = _extract_sv17_resampled_7p91_from_9p36(ct_sl, surf, nrm, flat)
-        del ct_sl
-        gc.collect()
+        sv_79, _, flat_79 = _extract_sv17_resampled_7p91_from_9p36(ct_sl, surf, nrm, flat)
+        print(f"    [{tag}] SV17 extracted ({time.time()-tu:.1f}s); running Plinius-116keV-v2 + Reader-V4...", flush=True)
 
-        # Score with Plinius-Surface-116keV-v2 (on native 9.362um) + Reader-V4 / Argus-V3 4-TTA (on 7.91um)!
+        # Score with Plinius-Surface-116keV-v2 (native 9.362um)
         r4_nf, r4_nr = infer_2d_reader_both_directions(m_r4, sv_nat, ps_r4, nm_r4, device=device, amp_dtype=amp_dtype)
         a116_nf, a116_nr = infer_2d_reader_both_directions(m_a3_116, sv_nat, ps_a3, nm_a3, device=device, amp_dtype=amp_dtype)
         s116_f, s116_r = 0.5 * r4_nf + 0.5 * a116_nf, 0.5 * r4_nr + 0.5 * a116_nr
         del sv_nat
 
-        r4_79f, r4_79r, r4_180f, r4_180r = _infer_4way_tta(m_r4, sv_79, ps_r4, nm_r4, device, amp_dtype)
+        # Score with Reader-V4 on exact 7.91um (4-TTA on primary P1_Exact & CORE_p72, fast 1-pass on +/-18 neighbors)
+        if sh["do_4tta"]:
+            r4_79f, r4_79r, r4_180f, r4_180r = _infer_4way_tta(m_r4, sv_79, ps_r4, nm_r4, device, amp_dtype)
+        else:
+            r4_79f, r4_79r = infer_2d_reader_both_directions(m_r4, sv_79, ps_r4, nm_r4, device=device, amp_dtype=amp_dtype)
+            r4_180f, r4_180r = 0.0, 0.0
         del sv_79
         gc.collect()
 
@@ -436,13 +518,12 @@ def main() -> None:
         r_f = float(np.corrcoef(r4_nf[solid].ravel(), a116_nf[solid].ravel())[0, 1])
         r_r = float(np.corrcoef(r4_nr[solid].ravel(), a116_nr[solid].ravel())[0, 1])
 
-        # Render 2x2 proof plate showing BOTH Plinius-116keV-v2 FWD/REV AND Reader-V4 7.91um FWD/REV!
         fig, axes = plt.subplots(2, 2, figsize=(18, 18), dpi=145)
         for ax, img, lbl, msk in [
             (axes[0, 0], s116_f, f"Plinius-116keV-v2 FWD (9.36um) | p995={sf_p:.3f} r={r_f:+.2f}", solid),
             (axes[0, 1], s116_r, f"Plinius-116keV-v2 REV (9.36um) | p995={sr_p:.3f} r={r_r:+.2f}", solid),
-            (axes[1, 0], r4_79f, f"Reader-V4 4-TTA FWD (7.91um) | p995={rf_p:.3f} r180={r4_180f:+.2f}", flat_79),
-            (axes[1, 1], r4_79r, f"Reader-V4 4-TTA REV (7.91um) | p995={rr_p:.3f} r180={r4_180r:+.2f}", flat_79),
+            (axes[1, 0], r4_79f, f"Reader-V4 {'4-TTA ' if sh['do_4tta'] else ''}FWD (7.91um) | p995={rf_p:.3f} r180={r4_180f:+.2f}", flat_79),
+            (axes[1, 1], r4_79r, f"Reader-V4 {'4-TTA ' if sh['do_4tta'] else ''}REV (7.91um) | p995={rr_p:.3f} r180={r4_180r:+.2f}", flat_79),
         ]:
             med = float(np.median(img[msk]))
             hi = max(0.45, float(np.percentile(img[msk], 99.5)))
@@ -456,15 +537,19 @@ def main() -> None:
         plt.close(fig)
 
         rec = {
-            "tag": tag, "coord_9um": [pz, py, px], "qa": qa,
+            "tag": tag, "coord_9um": sh["coord_9um"], "qa": qa,
             "s116_fwd_p995": round(sf_p, 4), "s116_rev_p995": round(sr_p, 4),
             "s116_r_fwd": round(r_f, 4), "s116_r_rev": round(r_r, 4),
             "r4_79_fwd_p995": round(rf_p, 4), "r4_79_rev_p995": round(rr_p, 4),
+            "r4_180_fwd": round(r4_180f, 4), "r4_180_rev": round(r4_180r, 4),
             "elapsed_s": round(time.time() - tu, 1),
         }
         probe_results.append(rec)
         print(f"  [LISTED 9.36um {tag}] lock={qa['locked_frac']*100:.0f}% rev={qa['reversal_frac']*100:.0f}% | "
               f"116v2: FWD={sf_p:.3f}(r={r_f:+.2f}) REV={sr_p:.3f}(r={r_r:+.2f}) | R4-7.9: FWD={rf_p:.3f} REV={rr_p:.3f} | {rec['elapsed_s']:.1f}s", flush=True)
+
+    del ct_sl, traced_sheets
+    gc.collect()
 
     # ---------------- PART 2: MANDATORY HELD-OUT PUBLIC GT VALIDATION ----------------
     gt_metrics = _run_heldout_public_gt_validation(m_r4, m_a3_zs, m_a3_116, device, amp_dtype, out_dir)
