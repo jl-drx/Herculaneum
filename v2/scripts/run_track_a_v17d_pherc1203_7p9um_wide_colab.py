@@ -33,6 +33,7 @@ SCRIPTS_DIR = REPO_V2 / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from herculaneum_v2.catalog import fetch_live_scroll_assets
 from herculaneum_v2.colab_runtime import select_gpu_profile
 from herculaneum_v2.surface_m7 import compute_flat_jacobian_mask_m7, trace_subvoxel_sheet_m7
 from herculaneum_v2.train_dinostos import open_s3_zarr_array
@@ -42,9 +43,10 @@ from run_track_a_v7_tri_consensus_reader_v4_colab import (  # type: ignore
     load_vesuvius_2d_reader,
 )
 from run_track_a_v10_pherc1203_2p4um_hunt_colab import _pick_best_2d_dir  # type: ignore
-
-PHERC1203_2P4UM_CT = "https://data.aws.ash2txt.org/samples/PHerc1203/volumes/20260319130212-2.403um-0.2m-77keV-masked.zarr"
-PHERC1203_2P4UM_SF = "https://data.aws.ash2txt.org/samples/PHerc1203/predictions/20260319130212-2.403um-0.2m-77keV-masked_surface-prediction-zarr.zarr"
+from run_track_a_v16_volumetric_metal_detector_colab import (  # type: ignore
+    _open_matching_surf_zarr,
+    _pick_s3_url,
+)
 
 # Exact L2 (9.612 um) coordinates from v17A top polarity hits + 1 smooth mid-scroll reference
 TARGETS_L2 = [
@@ -145,11 +147,14 @@ def main() -> None:
     import cv2  # type: ignore
     import matplotlib.pyplot as plt  # type: ignore
 
-    arr_ct_l2 = open_s3_zarr_array(PHERC1203_2P4UM_CT, resolution=2)  # L2 = 9.612 um
-    arr_sf_l2 = open_s3_zarr_array(PHERC1203_2P4UM_SF, resolution=0)  # L2 = 9.612 um
-    arr_ct_l1 = open_s3_zarr_array(PHERC1203_2P4UM_CT, resolution=1)  # L1 = 4.806 um
-    Z2, Y2, X2 = (int(v) for v in arr_sf_l2.shape)
-    print(f"Opened PHerc1203_2p4um: L2={arr_sf_l2.shape} (9.612um) | L1_ct={arr_ct_l1.shape} (4.806um)", flush=True)
+    assets = fetch_live_scroll_assets("PHerc1203", "20260319130212")
+    ct_url = _pick_s3_url(assets["volume_assets"]["ome-zarr"])
+    surf_url = _pick_s3_url(assets["volume_assets"]["surface-prediction-zarr"])
+    arr_ct_l2 = open_s3_zarr_array(ct_url, resolution=2)  # L2 = 9.612 um
+    arr_ct_l1 = open_s3_zarr_array(ct_url, resolution=1)  # L1 = 4.806 um
+    arr_sf_l2 = _open_matching_surf_zarr(surf_url, tuple(int(v) for v in arr_ct_l2.shape))
+    Z2, Y2, X2 = (min(int(arr_ct_l2.shape[i]), int(arr_sf_l2.shape[i])) for i in range(3))
+    print(f"Opened PHerc1203_2p4um: L2={(Z2, Y2, X2)} (9.612um) | L1_ct={arr_ct_l1.shape} (4.806um)", flush=True)
 
     m_r4, ps_r4, nm_r4 = load_vesuvius_2d_reader("domenicor046/reader-v4", "reader-v4.pth", ckpt_dir, device)
     m_a3, ps_a3, nm_a3 = load_vesuvius_2d_reader("ruiconte/argus-v3", "argus-v3.pth", ckpt_dir, device)
