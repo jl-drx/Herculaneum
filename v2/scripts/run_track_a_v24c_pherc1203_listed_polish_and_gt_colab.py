@@ -66,7 +66,7 @@ from run_track_a_v16_volumetric_metal_detector_colab import (  # type: ignore
 )
 from run_track_a_v23_pherc1203_prize_master_colab import (  # type: ignore
     _detect_row_baselines,
-    _infer_8way_d4_tta,
+    _infer_8way_dihedral_tta as _infer_8way_d4_tta,
 )
 from run_track_a_v24a_pherc1203_prize_polish_colab import (  # type: ignore
     _measure_representative_letters,
